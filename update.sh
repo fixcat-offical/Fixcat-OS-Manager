@@ -84,10 +84,9 @@ cd "$INSTALL_DIR"
 if git pull --ff-only 2>/dev/null; then
   ok "Репозиторий обновлён."
 else
-  warn "ff-обновление не удалось (локальные правки) — сбрасываю на origin/main."
-  git fetch --all -q 2>/dev/null || true
-  git reset --hard origin/main 2>/dev/null || git reset --hard HEAD
-  ok "Код сброшен к последней версии. (файл .env сохранён)"
+  fail "Не удалось обновить репозиторий без потери локальных изменений."
+  echo "   Проверьте git status и устраните конфликты вручную, затем запустите update.sh повторно."
+  exit 1
 fi
 
 step "2/3 — Зависимости и продакшн-сборка"

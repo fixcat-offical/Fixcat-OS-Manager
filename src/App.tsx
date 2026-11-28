@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { DashboardView } from './components/DashboardView';
@@ -16,6 +16,7 @@ import { UsersView } from './components/UsersView';
 import { HardwareView } from './components/HardwareView';
 import { NodesView } from './components/NodesView';
 import { AuthView } from './components/AuthView';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { useTheme } from './lib/useTheme';
 import { ContainerItem, SystemInfo, MetricHistoryPoint, AuthStatus, NodeItem } from './types';
 import { CheckCircle2, AlertCircle, Info } from 'lucide-react';
@@ -35,7 +36,8 @@ export default function App() {
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
   // Live refresh: panel always polls in real-time (no manual interval selection)
-  const LIVE_REFRESH_MS = 1500;
+  const LIVE_REFRESH_MS = 5000;
+  const fetchInFlight = useRef(false);
 
   // Auth State
   const [authStatus, setAuthStatus] = useState<AuthStatus>({
@@ -48,15 +50,17 @@ export default function App() {
   const [activeNoVncModal, setActiveNoVncModal] = useState<ContainerItem | null>(null);
   const [activeLogsModal, setActiveLogsModal] = useState<ContainerItem | null>(null);
   const [isDeployModalOpen, setIsDeployModalOpen] = useState<boolean>(false);
+  const [deployTemplate, setDeployTemplate] = useState<string | undefined>();
+  const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
 
   // Toast notifications
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
 
-  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
+  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success', durationMs = 3500) => {
     setToast({ message, type });
     setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
-    }, 3500);
+    }, durationMs);
   };
 
   // Device-aware fetch: routes any /api/* call to the active node through the
@@ -117,6 +121,11 @@ export default function App() {
     checkAuthStatus();
   }, [checkAuthStatus]);
 
+  useEffect(() => {
+    const panelTitle = systemInfo?.config?.panelTitle?.trim();
+    document.title = panelTitle || 'Fixcat OS Manager';
+  }, [systemInfo?.config?.panelTitle]);
+
   // Login Handler
   const handleLogin = async (username: string, pass: string): Promise<boolean> => {
     try {
@@ -130,6 +139,9 @@ export default function App() {
         localStorage.setItem('fixcat_auth_token', data.token);
         setAuthToken(data.token);
         setAuthStatus({ isRegistered: true, isAuthenticated: true, username: data.username, role: data.role });
+        setCurrentTab('dashboard');
+        setActiveNodeId('local');
+        localStorage.setItem('fixcat_active_node', 'local');
         showToast('Добро пожаловать в Fixcat OS Manager!', 'success');
         return true;
       }
@@ -140,18 +152,21 @@ export default function App() {
   };
 
   // Register Handler
-  const handleRegister = async (username: string, pass: string): Promise<boolean> => {
+  const handleRegister = async (username: string, pass: string, setupToken: string): Promise<boolean> => {
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password: pass }),
+        body: JSON.stringify({ username, password: pass, setupToken }),
       });
       const data = await res.json();
       if (res.ok && data.token) {
         localStorage.setItem('fixcat_auth_token', data.token);
         setAuthToken(data.token);
         setAuthStatus({ isRegistered: true, isAuthenticated: true, username: data.username, role: data.role });
+        setCurrentTab('dashboard');
+        setActiveNodeId('local');
+        localStorage.setItem('fixcat_active_node', 'local');
         showToast('Аккаунт администратора создан!', 'success');
         return true;
       }
@@ -164,19 +179,44 @@ export default function App() {
   // Logout Handler
   const handleLogout = async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST' });
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+      });
     } catch {
       // Logout error
     }
     localStorage.removeItem('fixcat_auth_token');
+    localStorage.removeItem('fixcat_active_node');
     setAuthToken(null);
+    setActiveNodeId('local');
     setAuthStatus((prev) => ({ ...prev, isAuthenticated: false }));
     showToast('Вы вышли из панели управления', 'info');
   };
 
+  const handleChangePassword = async (currentPassword: string, newPassword: string): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { success: false, error: data.error || 'Не удалось изменить пароль.' };
+      showToast(data.message || 'Пароль изменён.', 'success');
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Ошибка сети при смене пароля.' };
+    }
+  };
+
   // Fetch data
   const fetchData = useCallback(async () => {
-    if (!authStatus.isAuthenticated) return;
+    if (!authStatus.isAuthenticated || fetchInFlight.current) return;
+    fetchInFlight.current = true;
     setIsRefreshing(true);
     const isRemote = activeNodeId && activeNodeId !== 'local';
     try {
@@ -232,6 +272,7 @@ export default function App() {
     } catch (err) {
       console.error('Failed to fetch data:', err);
     } finally {
+      fetchInFlight.current = false;
       setIsRefreshing(false);
       setLastUpdated(new Date());
     }
@@ -297,8 +338,12 @@ export default function App() {
       }
       const data = await res.json();
       if (res.ok) {
-        showToast(data.message || 'ОС успешно развернута и запущена!', 'success');
+        const rdpInfo = data.rdpCredentials
+          ? ` RDP :${data.assignedRdpPort} — логин ${data.rdpCredentials.username}, пароль ${data.rdpCredentials.password}.`
+          : '';
+        showToast(`${data.message || 'ОС успешно развернута и запущена!'}${rdpInfo}`, rdpInfo ? 'info' : 'success', rdpInfo ? 15000 : 3500);
         setIsDeployModalOpen(false);
+        setDeployTemplate(undefined);
         await fetchData();
         setCurrentTab('novnc');
         return true;
@@ -310,6 +355,21 @@ export default function App() {
       showToast(err?.message || 'Ошибка выполнения сетевого запроса', 'error');
       throw err;
     }
+  };
+
+  const handleLaunchModule = (templateId: string) => {
+    setDeployTemplate(templateId);
+    setIsDeployModalOpen(true);
+  };
+
+  const handleOpenDeploy = () => {
+    setDeployTemplate(undefined);
+    setIsDeployModalOpen(true);
+  };
+
+  const handleCloseDeploy = () => {
+    setDeployTemplate(undefined);
+    setIsDeployModalOpen(false);
   };
 
   // Update Config handler
@@ -345,6 +405,7 @@ export default function App() {
 
   const runningCount = containers.filter((c) => c.State === 'running').length;
   const isDockerConnected = systemInfo?.docker?.socketAvailable || systemInfo?.docker?.mode === 'connected';
+  const isAdmin = authStatus.role === 'admin';
   const activeNode = activeNodeId && activeNodeId !== 'local' ? nodes.find((n) => n.id === activeNodeId) || null : null;
 
   return (
@@ -357,6 +418,7 @@ export default function App() {
         totalCount={containers.length}
         isDockerConnected={Boolean(isDockerConnected)}
         isOpenMobile={mobileMenuOpen}
+        isAdmin={isAdmin}
         onCloseMobile={() => setMobileMenuOpen(false)}
         mobileOpen={mobileMenuOpen}
         setMobileOpen={setMobileMenuOpen}
@@ -367,7 +429,7 @@ export default function App() {
         <Header
           currentTab={currentTab}
           systemInfo={systemInfo}
-          onOpenDeploy={() => setIsDeployModalOpen(true)}
+          onOpenDeploy={handleOpenDeploy}
           onRefresh={fetchData}
           isRefreshing={isRefreshing}
           onOpenQuickVnc={() => setCurrentTab('novnc')}
@@ -375,12 +437,14 @@ export default function App() {
           onLogout={handleLogout}
           username={authStatus.username}
           role={authStatus.role || null}
+          isAdmin={isAdmin}
           lastUpdated={lastUpdated}
           nodes={nodes}
           activeNodeId={activeNodeId}
           onChangeNode={handleChangeNode}
           theme={theme}
           onThemeChange={setTheme}
+          onChangePassword={() => setIsPasswordModalOpen(true)}
         />
 
         <main className="flex-1 overflow-y-auto p-3 sm:p-6 lg:p-8">
@@ -393,9 +457,10 @@ export default function App() {
               onOpenLogs={(c) => setActiveLogsModal(c)}
               onContainerAction={handleContainerAction}
               onNavigateTab={(tab) => setCurrentTab(tab)}
-              onOpenDeploy={() => setIsDeployModalOpen(true)}
+              onOpenDeploy={handleOpenDeploy}
               api={api}
               nodes={nodes}
+              isAdmin={isAdmin}
             />
           )}
 
@@ -405,11 +470,13 @@ export default function App() {
               onOpenNoVnc={(c) => setActiveNoVncModal(c)}
               onOpenLogs={(c) => setActiveLogsModal(c)}
               onContainerAction={handleContainerAction}
-              onOpenDeploy={() => setIsDeployModalOpen(true)}
+              onOpenDeploy={handleOpenDeploy}
               onRefresh={fetchData}
               isRefreshing={isRefreshing}
               api={api}
               remoteIp={activeNode?.ip || null}
+              isAdmin={isAdmin}
+              showToast={showToast}
             />
           )}
 
@@ -432,6 +499,7 @@ export default function App() {
             <NoVncFullView
               containers={containers}
               onContainerAction={handleContainerAction}
+              isAdmin={isAdmin}
             />
           )}
 
@@ -450,7 +518,7 @@ export default function App() {
           )}
 
           {currentTab === 'modules' && (
-            <ModulesView authToken={authToken} />
+            <ModulesView authToken={authToken} onLaunch={handleLaunchModule} />
           )}
 
           {currentTab === 'installer' && (
@@ -462,6 +530,7 @@ export default function App() {
               systemInfo={systemInfo}
               authToken={authToken}
               api={api}
+              onConfigChanged={fetchData}
             />
           )}
 
@@ -493,12 +562,25 @@ export default function App() {
 
       {isDeployModalOpen && (
         <DeployModal
-          onClose={() => setIsDeployModalOpen(false)}
+          onClose={handleCloseDeploy}
           onDeploy={handleDeployContainer}
           nodes={nodes}
           api={api}
           defaultNode={activeNodeId !== 'local' ? activeNodeId : undefined}
           authToken={authToken}
+          initialTemplate={deployTemplate}
+          defaultTemplate={systemInfo?.config?.defaultOsTemplate}
+          defaultRamMb={systemInfo?.config?.defaultRamMb}
+          defaultCpuCores={systemInfo?.config?.defaultCpuCores}
+          defaultResolution={systemInfo?.config?.defaultResolution}
+          defaultRestartPolicy={systemInfo?.config?.defaultRestartPolicy}
+        />
+      )}
+
+      {isPasswordModalOpen && (
+        <ChangePasswordModal
+          onClose={() => setIsPasswordModalOpen(false)}
+          onSubmit={handleChangePassword}
         />
       )}
 

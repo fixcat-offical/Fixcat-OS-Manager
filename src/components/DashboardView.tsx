@@ -92,6 +92,7 @@ interface DashboardViewProps {
   onOpenDeploy: () => void;
   api?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   nodes?: NodeItem[];
+  isAdmin?: boolean;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -105,6 +106,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenDeploy,
   api,
   nodes,
+  isAdmin = false,
 }) => {
   const runningContainers = containers.filter((c) => c.State === 'running');
   const pausedContainers = containers.filter((c) => c.State === 'paused');
@@ -138,18 +140,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const ramTotalGb = systemInfo ? (systemInfo.memory.total / (1024 * 1024 * 1024)).toFixed(1) : '0';
   const ramPercent = systemInfo ? systemInfo.memory.percent : 0;
   const isDockerActive = systemInfo?.docker?.socketAvailable || systemInfo?.docker?.mode === 'connected';
+  const gpuMonitoringDisabled = systemInfo?.config?.enableGpuTelemetry === false;
 
   const gpus = systemInfo?.gpus || [];
 
   // Chart data formatting
   const chartData = history.slice(-25).map((point) => {
-    const d: Record<string, string | number> = {
+    const d: Record<string, string | number | null> = {
       time: point.time,
       hostCpu: point.hostCpu,
       hostRam: point.hostRam,
     };
-    if (gpus.length > 0) d.gpu0 = point.gpuUsage?.[0] ?? 0;
-    if (gpus.length > 1) d.gpu1 = point.gpuUsage?.[1] ?? 0;
+    if (gpus.length > 0) d.gpu0 = point.gpuUsage?.[0] ?? null;
+    if (gpus.length > 1) d.gpu1 = point.gpuUsage?.[1] ?? null;
     return d;
   });
 
@@ -167,12 +170,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </p>
             </div>
           </div>
-          <button
-            onClick={() => onNavigateTab('settings')}
-            className="px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold shrink-0 cursor-pointer border border-amber-500/30"
-          >
-            Настройки Docker
-          </button>
+          {isAdmin && (
+            <button
+              onClick={() => onNavigateTab('settings')}
+              className="px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold shrink-0 cursor-pointer border border-amber-500/30"
+            >
+              Настройки Docker
+            </button>
+          )}
         </div>
       )}
 
@@ -188,7 +193,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div className="mt-3 flex items-baseline justify-between">
             <div className="text-2xl font-bold font-mono text-white">
-              {history.length > 0 ? history[history.length - 1].hostCpu : 0}%
+              {history.length > 0 ? `${history[history.length - 1].hostCpu}%` : '—'}
             </div>
             <span className="text-xs text-slate-400 font-mono">
               {systemInfo?.cpus.count || 1} vCPUs
@@ -212,7 +217,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div className="mt-3 flex items-baseline justify-between">
             <div className="text-2xl font-bold font-mono text-white">
-              {ramPercent}%
+              {systemInfo ? `${ramPercent}%` : '—'}
             </div>
             <span className="text-xs text-slate-400 font-mono">
               {ramUsedGb} / {ramTotalGb} GB
@@ -221,7 +226,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="mt-2 w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
             <div
               className="bg-cyan-500 h-1.5 rounded-full transition-all duration-500"
-              style={{ width: `${ramPercent}%` }}
+              style={{ width: `${systemInfo ? ramPercent : 0}%` }}
             />
           </div>
         </div>
@@ -263,7 +268,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div className="mt-3 flex items-baseline justify-between">
             <div className="text-2xl font-bold font-mono text-indigo-400">
-              {containers.filter((c) => c.osInfo?.noVncPort).length}
+              {containers.filter((c) => c.State === 'running' && c.osInfo?.noVncPort).length}
             </div>
             <button
               onClick={() => onNavigateTab('novnc')}
@@ -276,7 +281,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="mt-2 text-[11px] text-slate-400 flex items-center justify-between">
             <span>Статус noVNC:</span>
             <span className="font-mono text-slate-300">
-              {containers.filter((c) => c.osInfo?.noVncPort).length > 0 ? 'Готов к подключению' : 'Нет активных портов'}
+               {containers.some((c) => c.State === 'running' && c.osInfo?.noVncPort) ? 'Есть работающие рабочие столы' : 'Нет работающих рабочих столов'}
             </span>
           </div>
         </div>
@@ -340,17 +345,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="mt-3 grid grid-cols-2 gap-2">
             <div>
               <p className="text-[11px] text-slate-500 font-mono inline-flex items-center gap-1">RX <ArrowDown className="w-3 h-3" /></p>
-              <p className="text-xl font-bold font-mono text-white">{formatBytes(systemInfo?.network?.rx || 0)}</p>
+              <p className="text-xl font-bold font-mono text-white">{systemInfo?.network ? formatBytes(systemInfo.network.rx) : '—'}</p>
             </div>
             <div>
               <p className="text-[11px] text-slate-500 font-mono inline-flex items-center gap-1">TX <ArrowUp className="w-3 h-3" /></p>
-              <p className="text-xl font-bold font-mono text-amber-300">{formatBytes(systemInfo?.network?.tx || 0)}</p>
+              <p className="text-xl font-bold font-mono text-amber-300">{systemInfo?.network ? formatBytes(systemInfo.network.tx) : '—'}</p>
             </div>
           </div>
           <div className="mt-2 text-[11px] text-slate-400 flex items-center justify-between">
             <span>Версия панели:</span>
-            <span className="font-mono font-medium text-slate-200">{systemInfo?.app?.version || '2.6.0'}</span>
+              <span className="font-mono font-medium text-slate-200">{systemInfo?.app?.version || '—'}</span>
           </div>
+          {systemInfo?.network === null && (
+            <p className="mt-1 text-[10px] text-slate-500">
+              {systemInfo.config?.networkPollingEnabled === false
+                ? 'Мониторинг сети отключён в настройках'
+                : 'Сетевые счётчики на этом хосте недоступны'}
+            </p>
+          )}
         </div>
       </div>
 
@@ -362,7 +374,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <span>Мониторинг видеокарт GPU {gpus.length > 0 && `(${gpus.length} ускорителя)`}</span>
           </h2>
           <span className="text-xs text-slate-400 font-mono">
-            {gpus.length > 0 ? (gpus[0].name.includes('NVIDIA') ? 'NVIDIA CUDA GPU' : 'Intel Integrated GPU') : 'Видеокарта не обнаружена'}
+            {gpus.length > 0
+              ? (gpus[0].name.includes('NVIDIA') ? 'NVIDIA GPU' : 'Intel Integrated GPU')
+              : gpuMonitoringDisabled ? 'Мониторинг отключён' : 'Видеокарта не обнаружена'}
           </span>
         </div>
 
@@ -371,8 +385,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="w-10 h-10 rounded-2xl bg-slate-800 text-slate-500 flex items-center justify-center mx-auto mb-2">
               <Zap className="w-5 h-5" />
             </div>
-            <p className="text-xs text-slate-400">Видеокарта не обнаружена на этом хосте</p>
-            <p className="text-[11px] text-slate-500 mt-1">Подключите NVIDIA GPU или используйте хост с встроенной Intel графикой</p>
+            <p className="text-xs text-slate-400">{gpuMonitoringDisabled ? 'Мониторинг GPU отключён в настройках' : 'Видеокарта не обнаружена на этом хосте'}</p>
+            {!gpuMonitoringDisabled && <p className="text-[11px] text-slate-500 mt-1">Подключите поддерживаемую NVIDIA или Intel GPU</p>}
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -388,22 +402,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         GPU {gpu.id}
                       </span>
                       <span className="text-xs text-slate-400 font-mono">
-                        {gpu.temperatureC > 0 && <>{gpu.temperatureC}°C &bull; </>}
-                        {gpu.powerWatts > 0 && <>{gpu.powerWatts}W</>}
+                        {gpu.temperatureC !== null && gpu.temperatureC > 0 && <>{gpu.temperatureC}°C &bull; </>}
+                        {gpu.powerWatts !== null && gpu.powerWatts > 0 && <>{gpu.powerWatts}W</>}
                       </span>
                     </div>
                     <h3 className="font-bold text-white text-sm mt-1">{gpu.name}</h3>
                   </div>
                   <div className="text-right">
                     <span className="text-xl font-bold font-mono text-emerald-400">
-                      {gpu.usagePercent}%
+                      {gpu.usagePercent === null ? '—' : `${gpu.usagePercent}%`}
                     </span>
                     <div className="text-[10px] text-slate-400">Загрузка ГПУ</div>
                   </div>
                 </div>
 
                 <div className="space-y-1.5 pt-2 border-t border-slate-800">
-                  {gpu.vramTotalMb > 0 && gpu.vramTotalMb > gpu.vramUsedMb ? (
+                  {gpu.vramTotalMb !== null && gpu.vramUsedMb !== null && gpu.vramPercent !== null && gpu.vramTotalMb > 0 ? (
                     <>
                       <div className="flex justify-between text-xs font-mono">
                         <span className="text-slate-400">
@@ -422,7 +436,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </>
                   ) : (
                     <div className="text-[11px] text-slate-500 font-mono">
-                      {gpu.name.includes('Intel') ? 'Встроенная графика — выделенной памяти нет' : 'Нет данных о памяти'}
+                      {gpu.name.includes('Intel')
+                        ? 'Intel iGPU использует shared RAM; расход не измеряется драйвером'
+                        : 'Нет данных о памяти'}
                     </div>
                   )}
                 </div>
@@ -443,13 +459,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           <div className="flex items-center space-x-2">
-            <button
-              onClick={onOpenDeploy}
-              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm shadow-blue-600/20 transition-all cursor-pointer"
-            >
-              <PlusCircle className="w-3.5 h-3.5" />
-              <span>Развернуть ОС</span>
-            </button>
+            {isAdmin && (
+              <button
+                onClick={onOpenDeploy}
+                className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm shadow-blue-600/20 transition-all cursor-pointer"
+              >
+                <PlusCircle className="w-3.5 h-3.5" />
+                <span>Развернуть ОС</span>
+              </button>
+            )}
             <button
               onClick={() => onNavigateTab('containers')}
               className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-colors cursor-pointer"
@@ -472,18 +490,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 : 'Подключите сокет /var/run/docker.sock к приложению или укажите TCP Host в настройках для обнаружения контейнеров на вашем ноутбуке.'}
             </p>
             <div className="pt-2 flex justify-center gap-3">
-              <button
-                onClick={onOpenDeploy}
-                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer shadow-lg shadow-blue-600/20"
-              >
-                + Запустить первую ОС
-              </button>
-              <button
-                onClick={() => onNavigateTab('settings')}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
-              >
-                Настройки подключения
-              </button>
+              {isAdmin && (
+                <button
+                  onClick={onOpenDeploy}
+                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer shadow-lg shadow-blue-600/20"
+                >
+                  + Запустить первую ОС
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  onClick={() => onNavigateTab('settings')}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
+                >
+                  Настройки подключения
+                </button>
+              )}
             </div>
           </div>
         ) : (
@@ -574,7 +596,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
                   {/* Live Actions & noVNC launch */}
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center space-x-1.5">
+                    {isAdmin && <div className="flex items-center space-x-1.5">
                       {isRunning ? (
                         <>
                           <button
@@ -644,7 +666,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
-                    </div>
+                    </div>}
 
                     {/* noVNC CTA */}
                     {container.osInfo?.noVncPort ? (

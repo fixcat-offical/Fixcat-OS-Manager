@@ -22,6 +22,8 @@
 curl -fsSL https://raw.githubusercontent.com/fixcat-offical/Fixcat-OS-Manager/main/install.sh | sudo bash
 ```
 
+> **Безопасность:** панель по умолчанию слушает HTTP на всех интерфейсах. Не публикуйте порт напрямую в интернете: ограничьте его firewall/VPN или используйте HTTPS reverse proxy. Для reverse proxy задайте сервису `FIXCAT_BIND_HOST=127.0.0.1`, чтобы приложение не принимало прямые подключения извне.
+
 **Обновление одной командой**
 
 ```bash
@@ -159,6 +161,16 @@ PORT=3000 NODE_ENV=production node dist/server.js
 
 Откройте **http://localhost:3000**.
 
+При первой регистрации администратора потребуется одноразовый код настройки. Он записывается с правами только для владельца в `data/setup-token` и выводится в журнал сервера:
+
+```bash
+sudo cat /opt/fixcat-os-manager/data/setup-token
+# или
+sudo journalctl -u fixcat.service -n 100
+```
+
+После создания администратора код удаляется. Для нестандартной установки проверьте путь `FIXCAT_DATA_DIR` в `.env`.
+
 ---
 
 ## Модули
@@ -199,15 +211,18 @@ Backend · Node.js · Express · SSE (live-логи) · Docker Socket API · Web
 | `GET` | `/api/containers/:id/inspect` | Детали контейнера |
 | `POST` | `/api/containers/:id/rename` | Переименовать контейнер |
 | `GET` | `/api/containers/:id/logs` | Логи контейнера |
+| `GET` | `/api/containers/:id/rdp-credentials` | Учётные данные RDP (admin; только для живого контейнера) |
 | `POST` | `/api/containers/create` | Развернуть ОС |
+| `POST` | `/api/containers/batch` | Массовое действие над выбранными контейнерами (admin) |
+| `POST` | `/api/containers/prune` | Удалить остановленные контейнеры (admin) |
 | `GET` | `/api/images` | Локальные Docker-образы |
 | `GET` | `/api/docker/info` | Параметры Docker Engine |
 | `GET` | `/api/health` | Health-check панели |
 | `GET` | `/api/events` | Журнал событий панели и Docker |
 | `GET` | `/api/config/backup` | Скачать конфиг панели (JSON) |
 | `POST` | `/api/config/restore` | Восстановить конфиг из JSON |
-| `GET` | `/api/installer/status` | Статус установки |
-| `GET` | `/api/installer/stream` | SSE live-логи установки и модулей |
+| `GET` | `/api/installer/status` | Статус установки (admin) |
+| `GET` | `/api/installer/stream` | SSE live-логи установки и модулей (admin) |
 | `POST` | `/api/installer/start` | Запустить установщик |
 | `POST` | `/api/installer/stop` | Остановить установку |
 | `GET` | `/api/installer/script` | Скачать `install.sh` |
@@ -249,6 +264,8 @@ Backend · Node.js · Express · SSE (live-логи) · Docker Socket API · Web
 3. В шапке панели появится переключатель **Этот ПК / <узел>** — выберите устройство, и все вкладки (контейнеры, автозапуск, настройки, ресурсы, журнал, развёртывание ОС, управление железом) будут работать с выбранным ПК через единую панель.
 
 > Проксируется список безопасных путей `/api/*` (контейнеры, автозапуск, события, статистика, настройки, обновления, оборудование, образы, порты, Docker-info). Развёртывание ОС на удалённом узле выполняется напрямую на том ПК.
+
+> Для удалённых узлов используйте HTTPS с проверяемым сертификатом. HTTP оставляйте только внутри доверенной LAN/VPN: API-ключ панели не должен передаваться открытым текстом через интернет.
 
 ### Управление нейронкой через AI Agent API
 
@@ -306,3 +323,5 @@ MIT © Fixcat Dev Team. Сделано для сообщества Fixcat.
 
 > Windows XP — модуль для образовательных и исследовательских целей.
 > Убедитесь, что у вас есть права на используемое ПО.
+
+Для Linux-шаблонов панель создаёт уникальный случайный пароль RDP, показывает его после развёртывания и хранит в закрытом файле данных. Повторно получить данные можно через защищённый admin endpoint `/api/containers/:id/rdp-credentials`.

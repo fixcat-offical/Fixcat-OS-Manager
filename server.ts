@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import https from 'https';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
@@ -17,16 +18,46 @@ const app = express();
 
 // Port is configurable: env PORT (set by installer's systemd unit / .env override)
 const PORT = Number(process.env.PORT) || 3000;
+const BIND_HOST = process.env.FIXCAT_BIND_HOST || '0.0.0.0';
 
-app.use(express.json());
+app.set('query parser', 'simple');
+app.set('trust proxy', false);
+app.use(express.json({ limit: '1mb', inflate: false }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 
 // Ensure local data directory for Auth database
 // Overridable via FIXCAT_DATA_DIR so the installer can point to /opt/fixcat-os-manager/data
 const dataDir = process.env.FIXCAT_DATA_DIR || path.join(__dirname, 'data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
-}
+fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+try { fs.chmodSync(dataDir, 0o700); } catch { /* unsupported filesystem */ }
 const usersDbFile = path.join(dataDir, 'users.json');
+const setupTokenFile = path.join(dataDir, 'setup-token');
+
+function savePrivateJson(file: string, value: unknown): void {
+  const tempFile = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(value, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  try { fs.chmodSync(tempFile, 0o600); } catch { /* unsupported filesystem */ }
+  fs.renameSync(tempFile, file);
+}
+
+function secureExistingDataFiles(): void {
+  for (const file of ['users.json', 'settings.json', 'nodes.json', 'ports.json', 'rdp-credentials.json']) {
+    const fullPath = path.join(dataDir, file);
+    if (!fs.existsSync(fullPath)) continue;
+    try {
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isFile() && !stat.isSymbolicLink()) fs.chmodSync(fullPath, 0o600);
+    } catch { /* unsupported filesystem */ }
+  }
+}
+secureExistingDataFiles();
 
 interface UserRecord {
   username: string;
@@ -41,44 +72,157 @@ const appVersion = '2.8.0';
 
 // Multi-session support: token -> username
 const sessions = new Map<string, string>();
+const sessionExpiresAt = new Map<string, number>();
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_ATTEMPTS = 8;
+setInterval(() => {
+  const now = Date.now();
+  for (const [token, expiry] of sessionExpiresAt) {
+    if (expiry <= now) {
+      sessions.delete(token);
+      sessionExpiresAt.delete(token);
+    }
+  }
+  for (const [ip, attempt] of loginAttempts) {
+    if (attempt.resetAt <= now) loginAttempts.delete(ip);
+  }
+}, LOGIN_WINDOW_MS).unref();
 
 function getUsers(): UserRecord[] {
-  try {
-    if (fs.existsSync(usersDbFile)) {
-      const content = fs.readFileSync(usersDbFile, 'utf-8');
-      return JSON.parse(content);
-    }
-  } catch {
-    // Read error fallback
+  if (!fs.existsSync(usersDbFile)) return [];
+  const parsed: unknown = JSON.parse(fs.readFileSync(usersDbFile, 'utf-8'));
+  if (!Array.isArray(parsed) || parsed.some((user) =>
+    !user || typeof user.username !== 'string' || typeof user.passwordHash !== 'string'
+  )) {
+    throw new Error('База пользователей повреждена; регистрация заблокирована до восстановления.');
   }
-  return [];
+  return parsed as UserRecord[];
 }
 
 function saveUsers(users: UserRecord[]) {
-  fs.writeFileSync(usersDbFile, JSON.stringify(users, null, 2), 'utf-8');
+  savePrivateJson(usersDbFile, users);
 }
 
-function hashPassword(pass: string): string {
-  return crypto.createHash('sha256').update(pass + 'fixcat-salt-2026').digest('hex');
+function ensureFirstRunSetupToken(): void {
+  if (getUsers().length > 0) {
+    try {
+      const stat = fs.lstatSync(setupTokenFile);
+      if (stat.isFile() && !stat.isSymbolicLink()) fs.unlinkSync(setupTokenFile);
+    } catch { /* token file does not exist */ }
+    return;
+  }
+
+  let token = '';
+  try {
+    const stat = fs.lstatSync(setupTokenFile);
+    if (stat.isFile() && !stat.isSymbolicLink()) token = fs.readFileSync(setupTokenFile, 'utf-8').trim();
+    else fs.unlinkSync(setupTokenFile);
+  } catch { /* create a new first-run token */ }
+  if (!/^[a-f0-9]{64}$/i.test(token)) {
+    token = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(setupTokenFile, token, { encoding: 'utf-8', mode: 0o600 });
+    try { fs.chmodSync(setupTokenFile, 0o600); } catch { /* unsupported filesystem */ }
+  }
+  console.warn(`[Fixcat OS Manager] First-run setup token (read from ${setupTokenFile}): ${token}`);
+}
+
+function hashPassword(pass: string, salt = crypto.randomBytes(16).toString('hex')): string {
+  const hash = crypto.scryptSync(pass, salt, 64).toString('hex');
+  return `scrypt$${salt}$${hash}`;
+}
+const DUMMY_PASSWORD_HASH = hashPassword('fixcat-invalid-login-dummy');
+
+function verifyPassword(pass: string, stored: string): { valid: boolean; needsUpgrade: boolean } {
+  if (typeof stored !== 'string') return { valid: false, needsUpgrade: false };
+  if (stored.startsWith('scrypt$')) {
+    const [, salt, expectedHex] = stored.split('$');
+    if (!salt || !/^[a-f0-9]{32}$/i.test(salt) || !expectedHex || !/^[a-f0-9]{128}$/i.test(expectedHex)) {
+      return { valid: false, needsUpgrade: false };
+    }
+    const expected = Buffer.from(expectedHex, 'hex');
+    const actual = crypto.scryptSync(pass, salt, expected.length);
+    return { valid: crypto.timingSafeEqual(actual, expected), needsUpgrade: false };
+  }
+
+  // Upgrade hashes created by older releases after a successful login.
+  const legacy = crypto.createHash('sha256').update(pass + 'fixcat-salt-2026').digest('hex');
+  const valid = stored.length === legacy.length &&
+    crypto.timingSafeEqual(Buffer.from(stored), Buffer.from(legacy));
+  return { valid, needsUpgrade: valid };
+}
+
+function validPassword(password: unknown): password is string {
+  return typeof password === 'string' && password.length >= 8 && password.length <= 256;
 }
 
 // Resolve the currently logged-in username from the Authorization header
+function bearerTokenFromReq(req: any): string | null {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return null;
+  const match = /^Bearer\s+([^\s]+)$/i.exec(header);
+  return match?.[1] || null;
+}
+
 function currentUserFromReq(req: any): string | null {
-  const tokenHeader = req.headers.authorization?.replace('Bearer ', '');
+  const tokenHeader = bearerTokenFromReq(req);
   if (!tokenHeader) return null;
+  const expiry = sessionExpiresAt.get(tokenHeader);
+  if (!expiry || expiry <= Date.now()) {
+    sessions.delete(tokenHeader);
+    sessionExpiresAt.delete(tokenHeader);
+    return null;
+  }
   return sessions.get(tokenHeader) || null;
+}
+
+function createSession(token: string, username: string): void {
+  sessions.set(token, username);
+  sessionExpiresAt.set(token, Date.now() + SESSION_TTL_MS);
+}
+
+function deleteSession(token: string): void {
+  sessions.delete(token);
+  sessionExpiresAt.delete(token);
+}
+
+function revokeUserSessions(username: string, exceptToken?: string): void {
+  for (const [token, sessionUsername] of sessions) {
+    if (sessionUsername === username && token !== exceptToken) deleteSession(token);
+  }
 }
 
 // API key grants full admin access over HTTP (used by remote panel nodes)
 function isApiKeyAuthorized(req: any): boolean {
   if (!appConfig.apiKey) return false;
-  const provided = req.headers['x-fixcat-api-key'] || req.headers['x-api-key'] || req.headers.authorization?.replace('Bearer ', '');
-  return typeof provided === 'string' && provided === appConfig.apiKey;
+  const provided = req.headers['x-fixcat-api-key'] || req.headers['x-api-key'] || bearerTokenFromReq(req);
+  if (typeof provided !== 'string') return false;
+  const providedBytes = Buffer.from(provided);
+  const expectedBytes = Buffer.from(appConfig.apiKey);
+  if (providedBytes.length !== expectedBytes.length) return false;
+  return crypto.timingSafeEqual(providedBytes, expectedBytes);
+}
+
+function isAdminRequest(req: any): boolean {
+  if (isApiKeyAuthorized(req)) return true;
+  const username = currentUserFromReq(req);
+  if (!username) return false;
+  const user = getUsers().find((u) => u.username === username);
+  return Boolean(user && (user.role || 'admin') === 'admin' && (user.status || 'active') === 'active');
+}
+
+function publicConfig(includeAdminFields = false): Record<string, any> {
+  const { apiKey: _apiKey, ...safeConfig } = appConfig;
+  if (includeAdminFields) return safeConfig;
+  delete safeConfig.dockerSocketPath;
+  delete safeConfig.dockerTcpHost;
+  return safeConfig;
 }
 
 // Resolve whether current request holds a real user session even if API key present
 function sessionUserFromReq(req: any): string | null {
-  const tokenHeader = req.headers.authorization?.replace('Bearer ', '');
+  const tokenHeader = bearerTokenFromReq(req);
   if (!tokenHeader) return null;
   const u = sessions.get(tokenHeader);
   return u || null;
@@ -94,6 +238,12 @@ function requireAuth(req: any, res: any, next: () => void) {
   if (!username) {
     return res.status(401).json({ error: 'Не авторизован. Выполните вход заново.' });
   }
+  const user = getUsers().find((u) => u.username === username);
+  if (!user || (user.status || 'active') !== 'active') {
+    const token = bearerTokenFromReq(req);
+    if (token) deleteSession(token);
+    return res.status(401).json({ error: 'Учётная запись отключена. Выполните вход заново.' });
+  }
   (req as any).username = username;
   next();
 }
@@ -107,18 +257,15 @@ export function requireAdmin(req: any, res: any, next: () => void) {
   const username = currentUserFromReq(req);
   if (!username) return res.status(401).json({ error: 'Не авторизован.' });
   const user = getUsers().find((u) => u.username === username);
-  if (!user || (user.role || 'admin') !== 'admin') {
+  if (!user || (user.status || 'active') !== 'active') {
+    revokeUserSessions(username);
+    return res.status(401).json({ error: 'Учётная запись отключена. Выполните вход заново.' });
+  }
+  if ((user.role || 'admin') !== 'admin') {
     return res.status(403).json({ error: 'Требуются права администратора.' });
   }
   (req as any).username = username;
   next();
-}
-
-// Allow first-run bootstrap (no admins registered yet → open), else require admin.
-// Used by installer / module management so a fresh panel can still be set up.
-function allowBootstrapOrAdmin(req: any, res: any, next: () => void) {
-  if (getUsers().length === 0) return next();
-  return requireAdmin(req, res, next);
 }
 
 // In-memory event journal (last 150 events)
@@ -147,15 +294,33 @@ interface MetricPoint {
   time: string;
   hostCpu: number;
   hostRam: number;
-  gpuUsage?: number[];
+  gpuUsage?: (number | null)[];
   containers: Record<string, { cpu: number; ramMb: number }>;
 }
 
 const telemetryHistory: MetricPoint[] = [];
 const MAX_HISTORY = 40;
+let previousHostCpu: { idle: number; total: number } | null = null;
+
+function getHostCpuPercent(): number {
+  const cpus = os.cpus();
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    idle += cpu.times.idle;
+    total += Object.values(cpu.times).reduce((sum, value) => sum + value, 0);
+  }
+  const previous = previousHostCpu;
+  previousHostCpu = { idle, total };
+  if (!previous) return 0;
+  const idleDelta = idle - previous.idle;
+  const totalDelta = total - previous.total;
+  if (totalDelta <= 0) return 0;
+  return Number((Math.max(0, Math.min(100, (1 - idleDelta / totalDelta) * 100))).toFixed(1));
+}
 
 // User / Host configuration (persisted to settings.json)
-let appConfig: Record<string, any> = {
+const DEFAULT_APP_CONFIG: Record<string, any> = {
   hostIp: 'localhost',
   dockerSocketPath: '/var/run/docker.sock',
   dockerTcpHost: '',
@@ -185,14 +350,127 @@ let appConfig: Record<string, any> = {
   networkPollingEnabled: true,
   apiKey: '',
 };
+let appConfig: Record<string, any> = { ...DEFAULT_APP_CONFIG };
+
+function isValidConfigValue(key: string, value: unknown): boolean {
+  if (!Object.hasOwn(DEFAULT_APP_CONFIG, key)) return false;
+  if (typeof DEFAULT_APP_CONFIG[key] === 'boolean') return typeof value === 'boolean';
+  if (typeof DEFAULT_APP_CONFIG[key] === 'number') {
+    if (typeof value !== 'number' || !Number.isInteger(value)) return false;
+    if (key === 'maxHistoryPoints') return value >= 5 && value <= 200;
+    if (key === 'defaultRamMb') return value >= 256 && value <= 262144;
+    if (key === 'defaultCpuCores') return value >= 1 && value <= 128;
+    if (key === 'backupRetentionDays') return value >= 1 && value <= 3650;
+    return false;
+  }
+  if (typeof value !== 'string' || value.length > 255 || /[\0\r\n]/.test(value)) return false;
+
+  const enums: Record<string, string[]> = {
+    language: ['ru', 'en', 'uk'],
+    theme: ['dark', 'light', 'auto'],
+    updateChannel: ['main', 'dev', 'nightly'],
+    logLevel: ['debug', 'info', 'warn', 'error'],
+    novncScaleMode: ['fit', 'scale', 'remote'],
+    defaultRestartPolicy: ['no', 'always', 'unless-stopped', 'on-failure'],
+    defaultResolution: ['1920x1080', '1600x900', '1280x720', '1024x768'],
+    defaultOsTemplate: ['ubuntu', 'debian', 'kali', 'alpine', 'windows-xp', 'windows-7', 'windows-8', 'windows-10', 'windows-11'],
+  };
+  if (enums[key]) return enums[key].includes(value);
+  if (key === 'hostIp') return /^[a-zA-Z0-9.[\]:_-]{1,255}$/.test(value);
+  if (key === 'dockerSocketPath') return value.startsWith('/') && !value.split('/').includes('..');
+  if (key === 'dockerTcpHost') {
+    if (!value) return true;
+    try {
+      const url = new URL(value);
+      return url.protocol === 'tcp:' && !!url.hostname && !url.username && !url.password &&
+        !url.search && !url.hash && (!url.port || (Number(url.port) >= 1 && Number(url.port) <= 65535));
+    } catch {
+      return false;
+    }
+  }
+  if (key === 'apiKey') return /^[a-f0-9]{48,256}$/i.test(value);
+  if (key === 'panelTitle') return value.trim().length > 0 && value.length <= 80;
+  return value.length <= 255;
+}
+
+function applyConfigPatch(input: unknown, allowApiKey: boolean): string | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return 'Конфигурация должна быть JSON-объектом.';
+  const entries = Object.entries(input as Record<string, unknown>);
+  for (const [key, value] of entries) {
+    if (!Object.hasOwn(DEFAULT_APP_CONFIG, key)) return `Неизвестный параметр конфигурации: ${key}`;
+    if (key === 'apiKey' && !allowApiKey) continue;
+    if (!isValidConfigValue(key, value)) return `Некорректное значение параметра «${key}».`;
+  }
+  for (const [key, value] of entries) {
+    if (key === 'apiKey' && !allowApiKey) continue;
+    appConfig[key] = value;
+  }
+  return null;
+}
 
 const settingsFile = path.join(dataDir, 'settings.json');
+const rdpCredentialsFile = path.join(dataDir, 'rdp-credentials.json');
+
+interface RdpCredential {
+  username: string;
+  password: string;
+  port: number;
+  createdAt: string;
+}
+
+const rdpCredentials = new Map<string, RdpCredential>();
+
+function loadRdpCredentials(): void {
+  try {
+    if (!fs.existsSync(rdpCredentialsFile)) return;
+    const parsed = JSON.parse(fs.readFileSync(rdpCredentialsFile, 'utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    for (const [id, value] of Object.entries(parsed)) {
+      const record = value as any;
+      if (/^[a-f0-9]{12,64}$/i.test(id) &&
+          typeof record?.username === 'string' &&
+          typeof record?.password === 'string' &&
+          /^[a-f0-9]{48}$/i.test(record.password) &&
+          Number.isInteger(record.port) && record.port >= 1 && record.port <= 65535) {
+        rdpCredentials.set(id, {
+          username: record.username,
+          password: record.password,
+          port: record.port,
+          createdAt: String(record.createdAt || ''),
+        });
+      }
+    }
+  } catch {
+    // Invalid credentials file is not used.
+  }
+}
+
+function saveRdpCredentials(): void {
+  savePrivateJson(rdpCredentialsFile, Object.fromEntries(rdpCredentials));
+}
+
+function findRdpCredentialId(containerSelector: string): string | null {
+  if (rdpCredentials.has(containerSelector)) return containerSelector;
+  for (const id of rdpCredentials.keys()) {
+    if (id.startsWith(containerSelector) || containerSelector.startsWith(id)) return id;
+  }
+  return null;
+}
+
+function deleteRdpCredential(containerSelector: string): boolean {
+  const id = findRdpCredentialId(containerSelector);
+  return id ? rdpCredentials.delete(id) : false;
+}
 
 function loadAppConfig() {
   try {
     if (fs.existsSync(settingsFile)) {
       const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf-8'));
-      appConfig = { ...appConfig, ...saved };
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+        for (const [key, value] of Object.entries(saved)) {
+          if (isValidConfigValue(key, value)) appConfig[key] = value;
+        }
+      }
     }
   } catch {
     // Reset to defaults on corrupt file
@@ -204,14 +482,12 @@ function loadAppConfig() {
 }
 
 function saveAppConfig() {
-  try {
-    fs.writeFileSync(settingsFile, JSON.stringify(appConfig, null, 2), 'utf-8');
-  } catch {
-    // No permission to persist — ignore
-  }
+  savePrivateJson(settingsFile, appConfig);
 }
 
 loadAppConfig();
+loadRdpCredentials();
+ensureFirstRunSetupToken();
 
 // Map OS image → internal noVNC web port + VNC port
 function getImagePorts(image: string): { web: number; vnc: number } {
@@ -227,12 +503,12 @@ function getImagePorts(image: string): { web: number; vnc: number } {
 interface GpuInfo {
   id: number;
   name: string;
-  usagePercent: number;
-  vramUsedMb: number;
-  vramTotalMb: number;
-  vramPercent: number;
-  temperatureC: number;
-  powerWatts: number;
+  usagePercent: number | null;
+  vramUsedMb: number | null;
+  vramTotalMb: number | null;
+  vramPercent: number | null;
+  temperatureC: number | null;
+  powerWatts: number | null;
   driverVersion?: string;
 }
 
@@ -269,13 +545,6 @@ function readIntelGpuArch(): string | null {
   return null;
 }
 
-function readSysfsInt(filename: string): number | null {
-  try {
-    const v = parseInt(fs.readFileSync(filename, 'utf-8').trim(), 10);
-    return isNaN(v) ? null : v;
-  } catch { return null; }
-}
-
 function getIntelGpuInfo(): GpuInfo[] {
   const arch = readIntelGpuArch();
   if (!arch) return [];
@@ -295,37 +564,10 @@ function getIntelGpuInfo(): GpuInfo[] {
     }
   } catch {}
 
-  // Read frequency info
-  let curFreq = readSysfsInt(`${drmBase}/gt_cur_freq_mhz`);
-  const maxFreq = readSysfsInt(`${drmBase}/gt_max_freq_mhz`);
-  // Fallback: /sys/kernel/gt/ on newer kernels
-  if (curFreq === null) curFreq = readSysfsInt('/sys/kernel/gt/RP0_cur_freq_mhz');
-  const maxFreqFallback = maxFreq ?? readSysfsInt('/sys/kernel/gt/RP0_max_freq_mhz');
-
-  const usagePercent = (curFreq && maxFreqFallback)
-    ? Math.min(100, Math.round((curFreq / maxFreqFallback) * 100))
-    : 0;
-
-  // Temperature from coretemp / hwmon
-  let temperatureC = 0;
-  try {
-    const hwmons = fs.readdirSync('/sys/class/hwmon');
-    for (const h of hwmons) {
-      try {
-        const name = fs.readFileSync(`/sys/class/hwmon/${h}/name`, 'utf-8').trim();
-        if (name === 'coretemp') {
-          const inputs = fs.readdirSync(`/sys/class/hwmon/${h}`).filter(f => f.startsWith('temp') && f.endsWith('_input'));
-          if (inputs.length > 0) {
-            const v = readSysfsInt(`/sys/class/hwmon/${h}/${inputs[0]}`);
-            if (v !== null) { temperatureC = Math.round(v / 1000); break; }
-          }
-        }
-      } catch {}
-    }
-  } catch {}
-
-  // Shared memory: iGPU uses system RAM
-  const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+  // Do not infer utilization, GPU temperature, or VRAM from CPU frequency/coretemp/RAM.
+  // Those are not GPU utilization metrics. Require a real Intel DRM device and
+  // report unavailable metrics as null instead of fabricating zero/default values.
+  if (!drmBase) return [];
 
   // Driver version from /sys
   let driverVersion = '';
@@ -336,12 +578,12 @@ function getIntelGpuInfo(): GpuInfo[] {
   return [{
     id: 0,
     name: gpuName,
-    usagePercent,
-    vramUsedMb: 0,
-    vramTotalMb: totalMemMb,
-    vramPercent: 0,
-    temperatureC,
-    powerWatts: 0,
+    usagePercent: null,
+    vramUsedMb: null,
+    vramTotalMb: null,
+    vramPercent: null,
+    temperatureC: null,
+    powerWatts: null,
     driverVersion: driverVersion || undefined,
   }];
 }
@@ -350,6 +592,7 @@ function getGpuStats(): Promise<GpuInfo[]> {
   return new Promise((resolve) => {
     exec(
       'nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits',
+      { timeout: 5000, maxBuffer: 1024 * 1024 },
       (err, stdout) => {
         if (!err && stdout) {
           const lines = stdout.trim().split('\n');
@@ -357,11 +600,16 @@ function getGpuStats(): Promise<GpuInfo[]> {
             const parts = line.split(',').map((s) => s.trim());
             const index = parseInt(parts[0], 10) || idx;
             const name = parts[1] || `NVIDIA GPU ${idx}`;
-            const util = parseInt(parts[2], 10) || 0;
-            const memUsed = parseInt(parts[3], 10) || 0;
-            const memTotal = parseInt(parts[4], 10) || 16384;
-            const temp = parseInt(parts[5], 10) || 40;
-            const power = parseInt(parts[6], 10) || 50;
+            const parseMetric = (value: string | undefined): number | null => {
+              if (!value || !/^\d+(?:\.\d+)?$/.test(value)) return null;
+              const parsed = Number(value);
+              return Number.isFinite(parsed) ? parsed : null;
+            };
+            const util = parseMetric(parts[2]);
+            const memUsed = parseMetric(parts[3]);
+            const memTotal = parseMetric(parts[4]);
+            const temp = parseMetric(parts[5]);
+            const power = parseMetric(parts[6]);
 
             return {
               id: index,
@@ -369,7 +617,9 @@ function getGpuStats(): Promise<GpuInfo[]> {
               usagePercent: util,
               vramUsedMb: memUsed,
               vramTotalMb: memTotal,
-              vramPercent: Number(((memUsed / memTotal) * 100).toFixed(1)),
+              vramPercent: memUsed !== null && memTotal !== null && memTotal > 0
+                ? Number(((memUsed / memTotal) * 100).toFixed(1))
+                : null,
               temperatureC: temp,
               powerWatts: power,
             };
@@ -417,31 +667,36 @@ function isPortAvailable(port: number): Promise<boolean> {
   });
 }
 
-async function getAvailablePort(desiredPort: number): Promise<number> {
+async function getAvailablePort(desiredPort: number, maxPort = 65535): Promise<number> {
   let port = Math.max(1024, desiredPort);
-  while (port < 65535) {
+  while (port <= maxPort && port <= 65535) {
     const free = await isPortAvailable(port);
     if (free) {
       return port;
     }
     port++;
   }
-  return desiredPort;
+  throw new Error(`Не удалось найти свободный порт начиная с ${desiredPort}.`);
+}
+
+function isValidContainerSelector(selector: string): boolean {
+  return /^[a-fA-F0-9]{12,64}$/.test(selector) ||
+    /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(selector);
 }
 
 const LINUX_RDP_USERS: Record<string, string> = { ubuntu: 'headless', debian: 'abc', kali: 'kasm_user' };
 
-async function bootstrapLinuxRdp(containerId: string, osType: string): Promise<void> {
+async function bootstrapLinuxRdp(containerId: string, osType: string, password: string): Promise<void> {
   const user = LINUX_RDP_USERS[osType];
   if (!user) return;
   const script = [
+    'set -e',
     'export DEBIAN_FRONTEND=noninteractive',
-    'apt-get update -qq >/dev/null 2>&1 || true',
-    'apt-get install -y -qq xrdp >/dev/null 2>&1 || true',
-    `echo "${user}:${user}" | chpasswd >/dev/null 2>&1 || true`,
-    'service xrdp-sesman start >/dev/null 2>&1 || true',
-    'service xrdp start >/dev/null 2>&1 || true',
-    'true',
+    'apt-get update -qq',
+    'apt-get install -y -qq xrdp',
+    `echo "${user}:${password}" | chpasswd`,
+    'service xrdp-sesman start',
+    'service xrdp start',
   ].join(' && ');
   try {
     const execRes = await queryDockerSocket(`/containers/${containerId}/exec`, 'POST', {
@@ -453,15 +708,16 @@ async function bootstrapLinuxRdp(containerId: string, osType: string): Promise<v
     });
     const execId = execRes.data?.Id;
     if (execId) {
-      await queryDockerSocket(`/exec/${execId}/start`, 'POST', { Detach: false, Tty: false });
+       await queryDockerSocket(`/exec/${execId}/start`, 'POST', { Detach: true, Tty: false });
     }
   } catch (err) {
     console.error('linux-rdp-bootstrap:', err);
+    recordEvent('rdp-bootstrap', `Не удалось подготовить RDP для контейнера ${containerId.slice(0, 12)}`);
   }
 }
 
 // Helper to query Docker Unix socket or TCP Host
-function queryDockerSocket(pathStr: string, method = 'GET', postData?: any): Promise<{ statusCode: number; data: any }> {
+function queryDockerSocket(pathStr: string, method = 'GET', postData?: any, timeoutMs = 30000): Promise<{ statusCode: number; data: any }> {
   return new Promise((resolve, reject) => {
     const isTcp = appConfig.dockerTcpHost && appConfig.dockerTcpHost.startsWith('tcp://');
     let options: http.RequestOptions;
@@ -507,6 +763,7 @@ function queryDockerSocket(pathStr: string, method = 'GET', postData?: any): Pro
     req.on('error', (err) => {
       reject(err);
     });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`Таймаут Docker API (${timeoutMs} мс)`)));
 
     if (postData) {
       req.write(typeof postData === 'string' ? postData : JSON.stringify(postData));
@@ -622,6 +879,9 @@ function detectOSAndVnc(container: any) {
 
   let noVncPort: number | null = null;
   const ports = container.Ports || [];
+  const rdpPort = Array.isArray(ports)
+    ? ports.find((port: any) => port.PrivatePort === 3389 && port.PublicPort)?.PublicPort || null
+    : null;
 
   if (Array.isArray(ports)) {
     const candidates = [80, 6080, 6081, 6082, 3000, 3001, 3002, 3003, 6901, 8006, 8007, 8080];
@@ -651,6 +911,7 @@ function detectOSAndVnc(container: any) {
     icon,
     desktopEnv,
     noVncPort,
+    rdpPort,
     vncPath,
     vncUrl,
     resolution,
@@ -842,7 +1103,7 @@ function savePortRegistry() {
     fs.mkdirSync(dataDir, { recursive: true });
     const obj: Record<string, any> = {};
     for (const [id, e] of portRegistry) obj[id] = { name: e.name, port: e.port, restart: e.restart };
-    fs.writeFileSync(path.join(dataDir, 'ports.json'), JSON.stringify(obj, null, 2));
+    savePrivateJson(path.join(dataDir, 'ports.json'), obj);
   } catch { /* ignore */ }
 }
 
@@ -927,6 +1188,22 @@ function unbindPlaceholder(port: number): void {
 function unbindPlaceholderForContainer(id: string): void {
   for (const [port, p] of [...placeholders]) {
     if (p.containerId === id || p.containerId.startsWith(id) || id.startsWith(p.containerId)) unbindPlaceholder(port);
+  }
+}
+
+function cleanupContainerArtifacts(id: string, fallbackName = ''): void {
+  unbindPlaceholderForContainer(id);
+  const registry = getRegistryByContainerId(id);
+  if (registry) {
+    portRegistry.delete(registry.id);
+    savePortRegistry();
+  }
+  for (const cacheId of inspectPortCache.keys()) {
+    if (cacheId === id || cacheId.startsWith(id) || id.startsWith(cacheId)) inspectPortCache.delete(cacheId);
+  }
+  removeWindowsStorageByName(fallbackName || registry?.entry.name || '');
+  if (deleteRdpCredential(id)) {
+    try { saveRdpCredentials(); } catch { /* endpoint verifies the container still exists before returning credentials */ }
   }
 }
 
@@ -1019,40 +1296,42 @@ async function fetchAndReconcile(): Promise<void> {
 setInterval(() => { fetchAndReconcile().catch(() => {}); }, 10000);
 
 // Background metric recorder for REAL system stats
+let metricsRecording = false;
 setInterval(async () => {
-  if (!appConfig.statsEnabled) return;
-  const totalMem = os.totalmem();
-  const freeMem = os.freemem();
-  const usedMem = totalMem - freeMem;
-  const hostRamPercent = Number(((usedMem / totalMem) * 100).toFixed(1));
+  if (!appConfig.statsEnabled || metricsRecording) return;
+  metricsRecording = true;
+  try {
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    const usedMem = totalMem - freeMem;
+    const hostRamPercent = Number(((usedMem / totalMem) * 100).toFixed(1));
 
-  const cpus = os.cpus();
-  const avgCpu = cpus.reduce((acc, cpu) => {
-    const total = Object.values(cpu.times).reduce((a, b) => a + b, 0);
-    return acc + ((total - cpu.times.idle) / total) * 100;
-  }, 0) / (cpus.length || 1);
+    const hostCpu = getHostCpuPercent();
 
-  const now = new Date();
-  const timeStr = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}:${now.getSeconds().toString().padStart(2, '0')}`;
+    const now = new Date();
+    const timeStr = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}:${now.getSeconds().toString().padStart(2, '0')}`;
 
-  const containerStats: Record<string, { cpu: number; ramMb: number }> = {};
-  let gpuUsages: number[] = [];
-  if (appConfig.enableGpuTelemetry) {
-    const gpus = await getGpuStats();
-    gpuUsages = gpus.map((g) => g.usagePercent);
-  }
+    const containerStats: Record<string, { cpu: number; ramMb: number }> = {};
+    let gpuUsages: (number | null)[] = [];
+    if (appConfig.enableGpuTelemetry) {
+      const gpus = await getGpuStats();
+      gpuUsages = gpus.map((g) => g.usagePercent);
+    }
 
-  telemetryHistory.push({
-    timestamp: now.toISOString(),
-    time: timeStr,
-    hostCpu: Number((avgCpu || 0).toFixed(1)),
-    hostRam: hostRamPercent,
-    gpuUsage: gpuUsages,
-    containers: containerStats,
-  });
+    telemetryHistory.push({
+      timestamp: now.toISOString(),
+      time: timeStr,
+      hostCpu,
+      hostRam: hostRamPercent,
+      gpuUsage: gpuUsages,
+      containers: containerStats,
+    });
 
-  if (telemetryHistory.length > (appConfig.maxHistoryPoints || MAX_HISTORY)) {
-    telemetryHistory.shift();
+    if (telemetryHistory.length > (appConfig.maxHistoryPoints || MAX_HISTORY)) {
+      telemetryHistory.shift();
+    }
+  } finally {
+    metricsRecording = false;
   }
 }, 2000);
 
@@ -1060,26 +1339,43 @@ setInterval(async () => {
 app.get('/api/auth/status', (req, res) => {
   const users = getUsers();
   const username = currentUserFromReq(req);
-  const isAuthenticated = Boolean(username);
-  const user = isAuthenticated ? users.find((u) => u.username === username) : undefined;
+  const user = username ? users.find((u) => u.username === username) : undefined;
+  const isAuthenticated = Boolean(user && (user.status || 'active') === 'active');
+  if (username && !isAuthenticated) revokeUserSessions(username);
 
   res.json({
     isRegistered: users.length > 0,
     isAuthenticated,
     username: isAuthenticated ? username : null,
-    role: user?.role || null,
+    role: user ? (user.role || 'admin') : null,
   });
 });
 
 app.post('/api/auth/register', (req, res) => {
-  const { username, password } = req.body;
+  const username = String(req.body?.username || '').trim();
+  const password = req.body?.password;
+  const setupToken = req.body?.setupToken;
   if (!username || !password) {
     return res.status(400).json({ error: 'Имя пользователя и пароль обязательны' });
+  }
+  if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+    return res.status(400).json({ error: 'Логин: 3-32 символа, только буквы, цифры, точка, дефис и подчёркивание' });
+  }
+  if (!validPassword(password)) {
+    return res.status(400).json({ error: 'Пароль должен содержать от 8 до 256 символов' });
   }
 
   const users = getUsers();
   if (users.length > 0) {
     return res.status(400).json({ error: 'Администратор уже зарегистрирован' });
+  }
+  let expectedToken = '';
+  try { expectedToken = fs.readFileSync(setupTokenFile, 'utf-8').trim(); } catch { /* missing setup token */ }
+  const providedToken = typeof setupToken === 'string' ? Buffer.from(setupToken) : Buffer.alloc(0);
+  const expectedTokenBytes = Buffer.from(expectedToken);
+  if (!expectedToken || providedToken.length !== expectedTokenBytes.length ||
+      !crypto.timingSafeEqual(providedToken, expectedTokenBytes)) {
+    return res.status(403).json({ error: 'Нужен одноразовый код первичной настройки из логов сервера или файла data/setup-token.' });
   }
 
   const newUser: UserRecord = {
@@ -1092,8 +1388,9 @@ app.post('/api/auth/register', (req, res) => {
   };
 
   saveUsers([newUser]);
+  try { fs.unlinkSync(setupTokenFile); } catch { /* token will no longer be accepted once an admin exists */ }
   const token = crypto.randomUUID();
-  sessions.set(token, username);
+  createSession(token, username);
 
   res.json({
     success: true,
@@ -1105,35 +1402,53 @@ app.post('/api/auth/register', (req, res) => {
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const { username, password } = req.body;
+  const username = String(req.body?.username || '');
+  const password = String(req.body?.password || '');
+  const ip = req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const attempts = loginAttempts.get(ip);
+  if (attempts && attempts.resetAt > now && attempts.count >= MAX_LOGIN_ATTEMPTS) {
+    return res.status(429).json({ error: 'Слишком много неудачных попыток. Повторите вход через 15 минут.' });
+  }
+  if (attempts && attempts.resetAt <= now) loginAttempts.delete(ip);
   const users = getUsers();
 
-  const user = users.find((u) => u.username === username && u.passwordHash === hashPassword(password));
-  if (!user) {
+  const user = users.find((u) => u.username === username);
+  const passwordCheck = password.length <= 256
+    ? verifyPassword(password, user?.passwordHash || DUMMY_PASSWORD_HASH)
+    : { valid: false, needsUpgrade: false };
+  if (!user || !passwordCheck.valid) {
+    const current = loginAttempts.get(ip);
+    loginAttempts.set(ip, {
+      count: current && current.resetAt > now ? current.count + 1 : 1,
+      resetAt: current && current.resetAt > now ? current.resetAt : now + LOGIN_WINDOW_MS,
+    });
     return res.status(401).json({ error: 'Неверный логин или пароль' });
   }
   if ((user.status || 'active') === 'disabled') {
     return res.status(403).json({ error: 'Учётная запись отключена администратором' });
   }
 
+  loginAttempts.delete(ip);
   user.lastLoginAt = new Date().toISOString();
+  if (passwordCheck.needsUpgrade) user.passwordHash = hashPassword(password);
   saveUsers(users);
 
   const token = crypto.randomUUID();
-  sessions.set(token, username);
+  createSession(token, username);
 
   res.json({
     success: true,
     token,
     username,
-    role: user.role || 'user',
+    role: user.role || 'admin',
     message: 'Успешный вход в систему!',
   });
 });
 
 app.post('/api/auth/logout', (req, res) => {
-  const tokenHeader = req.headers.authorization?.replace('Bearer ', '');
-  if (tokenHeader) sessions.delete(tokenHeader);
+  const tokenHeader = bearerTokenFromReq(req);
+  if (tokenHeader) deleteSession(tokenHeader);
   res.json({ success: true });
 });
 
@@ -1145,15 +1460,17 @@ app.get('/api/users', requireAdmin, (req, res) => {
 
 // Create user (admin only)
 app.post('/api/users', requireAdmin, (req, res) => {
-  const { username, password, role } = req.body;
+  const username = String(req.body?.username || '').trim();
+  const password = req.body?.password;
+  const { role } = req.body || {};
   if (!username || !password) {
     return res.status(400).json({ error: 'Имя пользователя и пароль обязательны' });
   }
   if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
     return res.status(400).json({ error: 'Логин: 3-32 символа, только буквы, цифры, точка, дефис, подчёркивание' });
   }
-  if (password.length < 4) {
-    return res.status(400).json({ error: 'Пароль должен быть не короче 4 символов' });
+  if (!validPassword(password)) {
+    return res.status(400).json({ error: 'Пароль должен содержать от 8 до 256 символов' });
   }
 
   const users = getUsers();
@@ -1184,6 +1501,12 @@ app.put('/api/users/:username', requireAdmin, (req, res) => {
   if (idx === -1) {
     return res.status(404).json({ error: 'Пользователь не найден' });
   }
+  if (newName !== undefined && typeof newName !== 'string') {
+    return res.status(400).json({ error: 'Логин должен быть строкой.' });
+  }
+  if (password !== undefined && password !== '' && !validPassword(password)) {
+    return res.status(400).json({ error: 'Пароль должен содержать от 8 до 256 символов' });
+  }
 
   // Guards
   if (current === me && role && role !== 'admin') {
@@ -1192,7 +1515,8 @@ app.put('/api/users/:username', requireAdmin, (req, res) => {
   if (current === me && status === 'disabled') {
     return res.status(400).json({ error: 'Нельзя отключить собственную учётную запись' });
   }
-  if (users[idx].role === 'admin' && role !== 'admin' && users.filter((u) => (u.role || 'admin') === 'admin').length <= 1) {
+  const wasAdmin = (users[idx].role || 'admin') === 'admin';
+  if (wasAdmin && role !== 'admin' && users.filter((u) => (u.role || 'admin') === 'admin').length <= 1) {
     return res.status(400).json({ error: 'Нельзя удалить последнего администратора' });
   }
 
@@ -1210,11 +1534,15 @@ app.put('/api/users/:username', requireAdmin, (req, res) => {
     }
   }
 
-  if (password && password.length >= 4) {
+  if (password) {
     users[idx].passwordHash = hashPassword(password);
+    revokeUserSessions(users[idx].username, current === me ? bearerTokenFromReq(req) || undefined : undefined);
   }
   if (role === 'admin' || role === 'user') users[idx].role = role;
   if (status === 'active' || status === 'disabled') users[idx].status = status;
+  if (status === 'disabled') {
+    revokeUserSessions(users[idx].username);
+  }
 
   saveUsers(users);
   recordEvent('user', `Обновлён пользователь «${users[idx].username}»`);
@@ -1234,14 +1562,12 @@ app.delete('/api/users/:username', requireAdmin, (req, res) => {
   if (username === me) {
     return res.status(400).json({ error: 'Нельзя удалить собственную учётную запись' });
   }
-  if (users[idx].role === 'admin' && users.filter((u) => (u.role || 'admin') === 'admin').length <= 1) {
+  if ((users[idx].role || 'admin') === 'admin' && users.filter((u) => (u.role || 'admin') === 'admin').length <= 1) {
     return res.status(400).json({ error: 'Нельзя удалить последнего администратора' });
   }
 
   const [removed] = users.splice(idx, 1);
-  for (const [token, uname] of sessions.entries()) {
-    if (uname === removed.username) sessions.delete(token);
-  }
+  revokeUserSessions(removed.username);
   saveUsers(users);
   recordEvent('user', `Удалён пользователь «${removed.username}»`);
   res.json({ success: true, deleted: removed.username });
@@ -1255,14 +1581,15 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
   const idx = users.findIndex((u) => u.username === me);
 
   if (idx === -1) return res.status(404).json({ error: 'Пользователь не найден' });
-  if (users[idx].passwordHash !== hashPassword(String(currentPassword || ''))) {
+  if (!verifyPassword(String(currentPassword || ''), users[idx].passwordHash).valid) {
     return res.status(400).json({ error: 'Текущий пароль неверен' });
   }
-  if (!newPassword || String(newPassword).length < 4) {
-    return res.status(400).json({ error: 'Новый пароль должен быть не короче 4 символов' });
+  if (!validPassword(newPassword)) {
+    return res.status(400).json({ error: 'Новый пароль должен содержать от 8 до 256 символов' });
   }
 
   users[idx].passwordHash = hashPassword(String(newPassword));
+  revokeUserSessions(me, bearerTokenFromReq(req) || undefined);
   saveUsers(users);
   res.json({ success: true, message: 'Пароль успешно изменён' });
 });
@@ -1283,7 +1610,7 @@ app.get('/api/users/backup', requireAdmin, (req, res) => {
 });
 
 // --- INSTALLER & EXPORT KIT ENDPOINTS ---
-app.get('/api/installer/check-requirements', async (req, res) => {
+app.get('/api/installer/check-requirements', requireAdmin, async (req, res) => {
   const gpus = await getGpuStats();
   const socketExists = fs.existsSync(appConfig.dockerSocketPath);
   const totalMemGb = Number((os.totalmem() / (1024 * 1024 * 1024)).toFixed(1));
@@ -1309,13 +1636,13 @@ app.get('/api/installer/check-requirements', async (req, res) => {
   });
 });
 
-app.get('/api/installer/export-kit', async (req, res) => {
+app.get('/api/installer/export-kit', requireAdmin, async (req, res) => {
   const gpus = await getGpuStats();
 
   res.json({
     app: {
       name: 'Fixcat OS Manager',
-      version: '2.5.0',
+      version: appVersion,
       description: 'Автономная веб-панель управления операционными системами Docker, noVNC и контейнерами',
     },
     system: {
@@ -1361,23 +1688,27 @@ function getDiskUsage() {
 }
 
 // Aggregate real network RX/TX totals from /proc/net/dev
-function getNetworkTotals() {
+function getNetworkTotals(): { rx: number; tx: number } | null {
   let rx = 0;
   let tx = 0;
+  let foundInterface = false;
   try {
     const content = fs.readFileSync('/proc/net/dev', 'utf-8');
     for (const line of content.split('\n').slice(2)) {
-      const m = line.trim().match(/^([\w.-]+):\s+(\d+)\s+(\d+).*?(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$/);
-      if (!m) continue;
-      const iface = m[1];
+      const separator = line.indexOf(':');
+      if (separator < 0) continue;
+      const iface = line.slice(0, separator).trim();
       if (iface === 'lo' || iface === 'docker0' || iface?.startsWith('veth') || iface?.startsWith('br-')) continue;
-      rx += parseInt(m[2], 10) || 0;
-      tx += parseInt(m[10], 10) || 0;
+      const counters = line.slice(separator + 1).trim().split(/\s+/).map(Number);
+      if (counters.length < 16 || !Number.isFinite(counters[0]) || !Number.isFinite(counters[8])) continue;
+      rx += counters[0];
+      tx += counters[8];
+      foundInterface = true;
     }
   } catch {
-    // ignore
+    return null;
   }
-  return { rx, tx };
+  return foundInterface ? { rx, tx } : null;
 }
 
 app.get('/api/system', requireAuth, async (req, res) => {
@@ -1386,10 +1717,11 @@ app.get('/api/system', requireAuth, async (req, res) => {
   const freeMem = os.freemem();
   const usedMem = totalMem - freeMem;
   const socketExists = fs.existsSync(appConfig.dockerSocketPath);
-  const gpus = await getGpuStats();
+  const gpus = appConfig.enableGpuTelemetry ? await getGpuStats() : [];
+  const admin = isAdminRequest(req);
 
   res.json({
-    app: { name: 'Fixcat OS Manager', version: appVersion },
+    app: { name: appConfig.panelTitle || 'Fixcat OS Manager', version: appVersion },
     hostname: os.hostname(),
     platform: os.platform(),
     arch: os.arch(),
@@ -1407,40 +1739,43 @@ app.get('/api/system', requireAuth, async (req, res) => {
       percent: Number(((usedMem / totalMem) * 100).toFixed(1)),
     },
     disk: getDiskUsage(),
-    network: getNetworkTotals(),
+    network: appConfig.networkPollingEnabled ? getNetworkTotals() : null,
     gpus,
     loadAvg: os.loadavg(),
-    networkInterfaces: os.networkInterfaces(),
-    processMemory: process.memoryUsage(),
+    networkInterfaces: admin ? os.networkInterfaces() : undefined,
+    processMemory: admin ? process.memoryUsage() : undefined,
     docker: {
-      socketPath: appConfig.dockerSocketPath,
+      socketPath: admin ? appConfig.dockerSocketPath : null,
       socketAvailable: socketExists,
-      tcpHost: appConfig.dockerTcpHost,
+      tcpHost: admin ? appConfig.dockerTcpHost : null,
       mode: socketExists || appConfig.dockerTcpHost ? 'connected' : 'disconnected',
     },
-    config: appConfig,
-    apiKey: appConfig.apiKey || null,
-    nodes: nodes.map((n) => ({
+    config: publicConfig(admin),
+    nodes: admin ? nodes.map((n) => ({
       id: n.id,
       name: n.name,
       ip: n.ip,
       port: n.port,
       createdAt: n.createdAt,
       status: nodeStatuses.get(n.id) || { online: false, checkedAt: null },
-    })),
+    })) : [],
   });
 });
 
 // 2. Free Port Scanner Endpoint
-app.get('/api/ports/next', requireAuth, async (req, res) => {
-  const desired = parseInt(req.query.desired as string, 10) || 6082;
-  const freePort = await getAvailablePort(desired);
-  const freeVncPort = await getAvailablePort(freePort + 100);
-  res.json({
-    requestedPort: desired,
-    freePort,
-    freeVncPort,
-  });
+app.get('/api/ports/next', requireAdmin, async (req, res) => {
+  const rawDesired = req.query.desired;
+  const desired = rawDesired === undefined ? 6082 : Number(rawDesired);
+  if (!Number.isInteger(desired) || desired < 1 || desired > 65335) {
+    return res.status(400).json({ error: 'Запрашиваемый порт должен быть в диапазоне 1–65335.' });
+  }
+  try {
+    const freePort = await getAvailablePort(desired, 65335);
+    const freeVncPort = await getAvailablePort(freePort + 100, 65435);
+    res.json({ requestedPort: desired, freePort, freeVncPort });
+  } catch (err: any) {
+    res.status(503).json({ error: err.message });
+  }
 });
 
 // 3. List REAL OS Containers
@@ -1461,6 +1796,9 @@ app.get('/api/containers', requireAuth, async (req, res) => {
           }
 
           const osInfo = detectOSAndVnc(c);
+          const rdpCredentialId = findRdpCredentialId(c.Id);
+          const rdpCredential = rdpCredentialId ? rdpCredentials.get(rdpCredentialId) : undefined;
+          if (rdpCredential) osInfo.rdpPort = rdpCredential.port;
 
           let stats = {
             cpuPercent: 0,
@@ -1471,6 +1809,7 @@ app.get('/api/containers', requireAuth, async (req, res) => {
             networkTx: 0,
             blockRead: 0,
             blockWrite: 0,
+            blockIoAvailable: false,
             pids: 0,
           };
 
@@ -1498,6 +1837,17 @@ app.get('/api/containers', requireAuth, async (req, res) => {
                     tx += net.tx_bytes || 0;
                   });
                 }
+                let blockRead = 0, blockWrite = 0;
+                const blockIo = s.blkio_stats?.io_service_bytes_recursive;
+                if (Array.isArray(blockIo)) {
+                  for (const entry of blockIo) {
+                    const operation = String(entry?.op || '').toLowerCase();
+                    const value = Number(entry?.value);
+                    if (!Number.isFinite(value) || value < 0) continue;
+                    if (operation === 'read') blockRead += value;
+                    if (operation === 'write') blockWrite += value;
+                  }
+                }
 
                 stats = {
                   cpuPercent,
@@ -1506,8 +1856,9 @@ app.get('/api/containers', requireAuth, async (req, res) => {
                   memoryPercent: memPercent,
                   networkRx: rx,
                   networkTx: tx,
-                  blockRead: 0,
-                  blockWrite: 0,
+                  blockRead,
+                  blockWrite,
+                  blockIoAvailable: Array.isArray(blockIo),
                   pids: s.pids_stats?.current || 0,
                 };
               }
@@ -1544,9 +1895,85 @@ app.get('/api/containers', requireAuth, async (req, res) => {
 });
 
 // 4. Container Actions
+app.post('/api/containers/batch', requireAdmin, async (req, res) => {
+  const { ids, action } = req.body || {};
+  const allowedActions = ['start', 'stop', 'restart', 'pause', 'unpause', 'remove'];
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 ||
+      ids.some((id: unknown) => typeof id !== 'string' || !isValidContainerSelector(id)) ||
+      !allowedActions.includes(action)) {
+    return res.status(400).json({ error: 'Укажите до 100 корректных контейнеров и допустимое действие.' });
+  }
+
+  const results = await Promise.all([...new Set(ids as string[])].map(async (id) => {
+    try {
+      if (action === 'start' || action === 'restart') unbindPlaceholderForContainer(id);
+      const isRemove = action === 'remove';
+      const dockerPath = isRemove
+        ? `/containers/${encodeURIComponent(id)}?force=1`
+        : `/containers/${encodeURIComponent(id)}/${action}`;
+      const result = await queryDockerSocket(dockerPath, isRemove ? 'DELETE' : 'POST');
+      if (result.statusCode >= 300) {
+        return { id, success: false, error: result.data?.message || 'Docker отклонил действие.' };
+      }
+      if (isRemove) cleanupContainerArtifacts(id);
+      recordEvent('action', `Массовое действие «${action}» выполнено`, id.slice(0, 12), id);
+      return { id, success: true };
+    } catch (error: any) {
+      return { id, success: false, error: error?.message || 'Ошибка Docker API.' };
+    }
+  }));
+  const failed = results.filter((result) => !result.success);
+  res.json({
+    success: failed.length === 0,
+    action,
+    total: results.length,
+    succeeded: results.length - failed.length,
+    failed,
+    message: `Выполнено: ${results.length - failed.length}/${results.length}${failed.length ? `; ошибок: ${failed.length}` : ''}.`,
+  });
+});
+
+app.post('/api/containers/prune', requireAdmin, async (_req, res) => {
+  try {
+    const { statusCode, data } = await queryDockerSocket('/containers/json?all=1');
+    if (statusCode !== 200 || !Array.isArray(data)) {
+      return res.status(502).json({ error: 'Не удалось получить список контейнеров Docker.' });
+    }
+    const stopped = data.filter((container: any) => ['exited', 'dead', 'created'].includes(container.State));
+    const results = await Promise.all(stopped.map(async (container: any) => {
+      try {
+        const result = await queryDockerSocket(`/containers/${encodeURIComponent(container.Id)}?force=1`, 'DELETE');
+        if (result.statusCode >= 300) {
+          return { id: container.Id, success: false, error: result.data?.message || 'Удаление отклонено Docker.' };
+        }
+        const name = String(container.Names?.[0] || '').replace(/^\//, '');
+        cleanupContainerArtifacts(container.Id, name);
+        recordEvent('action', `Остановленный контейнер «${name || container.Id.slice(0, 12)}» очищен`, name, container.Id);
+        return { id: container.Id, success: true };
+      } catch (error: any) {
+        return { id: container.Id, success: false, error: error?.message || 'Ошибка Docker API.' };
+      }
+    }));
+    const failed = results.filter((result) => !result.success);
+    res.json({
+      success: failed.length === 0,
+      removed: results.length - failed.length,
+      failed,
+      total: stopped.length,
+      message: `Удалено остановленных контейнеров: ${results.length - failed.length}/${stopped.length}.`,
+    });
+  } catch (error: any) {
+    res.status(502).json({ error: error?.message || 'Ошибка подключения к Docker.' });
+  }
+});
+
 app.post('/api/containers/:id/action', requireAdmin, async (req, res) => {
   const { id } = req.params;
   const { action } = req.body;
+  if (!isValidContainerSelector(id)) return res.status(400).json({ error: 'Некорректный идентификатор контейнера.' });
+  if (!['start', 'stop', 'restart', 'pause', 'unpause', 'remove'].includes(action)) {
+    return res.status(400).json({ error: 'Недопустимое действие с контейнером.' });
+  }
 
   try {
     // Free the placeholder so Docker can take back the port when starting/restarting.
@@ -1563,12 +1990,7 @@ app.post('/api/containers/:id/action', requireAdmin, async (req, res) => {
     const { statusCode, data } = await queryDockerSocket(dockerPath, dockerMethod);
     if (statusCode < 300) {
       if (action === 'remove') {
-        const reg = getRegistryByContainerId(id);
-        if (reg) {
-          portRegistry.delete(reg.id);
-          savePortRegistry();
-        }
-        removeWindowsStorageByName(reg?.entry?.name || '');
+        cleanupContainerArtifacts(id);
         try {
           await queryDockerSocket('/images/prune', 'POST', { filters: { dangling: { true: true } } });
         } catch { /* best effort */ }
@@ -1584,8 +2006,9 @@ app.post('/api/containers/:id/action', requireAdmin, async (req, res) => {
 });
 
 // 5. Container Logs
-app.get('/api/containers/:id/logs', requireAuth, async (req, res) => {
+app.get('/api/containers/:id/logs', requireAdmin, async (req, res) => {
   const { id } = req.params;
+  if (!isValidContainerSelector(id)) return res.status(400).json({ error: 'Некорректный идентификатор контейнера.' });
 
   try {
     const { statusCode, data } = await queryDockerSocket(`/containers/${id}/logs?stdout=1&stderr=1&tail=150`);
@@ -1603,6 +2026,7 @@ app.get('/api/containers/:id/logs', requireAuth, async (req, res) => {
 app.post('/api/containers/:id/rename', requireAdmin, async (req, res) => {
   const { id } = req.params;
   const { name } = req.body || {};
+  if (!isValidContainerSelector(id)) return res.status(400).json({ error: 'Некорректный идентификатор контейнера.' });
   if (!name || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,63}$/.test(name)) {
     return res.status(400).json({ error: 'Новое имя: 3-64 символа, буквы/цифры/точка/дефис/подчёркивание, первым символом буква или цифра' });
   }
@@ -1619,7 +2043,7 @@ app.post('/api/containers/:id/rename', requireAdmin, async (req, res) => {
 });
 
 // 4c. Docker Version + Info (dashboard for diagnostics)
-app.get('/api/docker/info', requireAuth, async (req, res) => {
+app.get('/api/docker/info', requireAdmin, async (req, res) => {
   try {
     const [verRes, infoRes] = await Promise.all([
       queryDockerSocket('/version'),
@@ -1657,14 +2081,8 @@ app.get('/api/health', async (req, res) => {
   const socketExists = fs.existsSync(appConfig.dockerSocketPath);
   res.json({
     status: 'ok',
-    app: appVersion,
-    uptimeSeconds: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
-    docker: {
-      socketAvailable: socketExists,
-      socketPath: appConfig.dockerSocketPath,
-      mode: socketExists || appConfig.dockerTcpHost ? 'connected' : 'disconnected',
-    },
+    dependencies: { docker: socketExists || Boolean(appConfig.dockerTcpHost) },
   });
 });
 
@@ -1698,7 +2116,9 @@ app.get('/api/images', requireAuth, async (req, res) => {
 app.get('/api/events', requireAuth, async (req, res) => {
   let dockerEvents: any[] = [];
   try {
-    const { statusCode, data } = await queryDockerSocket('/events?since=' + Math.floor(Date.now() / 1000 - 300), 'GET');
+    const now = Math.floor(Date.now() / 1000);
+    const since = now - 300;
+    const { statusCode, data } = await queryDockerSocket(`/events?since=${since}&until=${now}`, 'GET');
     if (statusCode === 200 && Array.isArray(data)) {
       dockerEvents = data
         .filter((e: any) => ['container', 'image'].includes(e.Type))
@@ -1722,22 +2142,23 @@ app.get('/api/config/backup', requireAdmin, (req, res) => {
 
 app.post('/api/config/restore', requireAdmin, (req, res) => {
   const cfg = req.body?.config;
-  if (!cfg || typeof cfg !== 'object') {
-    return res.status(400).json({ error: 'Отсутствует блок "config" в загруженном файле.' });
+  const previous = { ...appConfig };
+  const error = applyConfigPatch(cfg, true);
+  if (error) return res.status(400).json({ error });
+  try {
+    saveAppConfig();
+  } catch {
+    appConfig = previous;
+    return res.status(500).json({ error: 'Не удалось записать конфигурацию на диск.' });
   }
-  for (const key of Object.keys(cfg)) {
-    if (key in appConfig) {
-      appConfig[key] = cfg[key];
-    }
-  }
-  saveAppConfig();
   recordEvent('config', 'Конфигурация восстановлена из бэкапа');
   res.json({ success: true, config: appConfig, message: 'Конфигурация успешно применена.' });
 });
 
 // 5b. Container Inspect (full Docker metadata)
-app.get('/api/containers/:id/inspect', requireAuth, async (req, res) => {
+app.get('/api/containers/:id/inspect', requireAdmin, async (req, res) => {
   const { id } = req.params;
+  if (!isValidContainerSelector(id)) return res.status(400).json({ error: 'Некорректный идентификатор контейнера.' });
   try {
     const { statusCode, data } = await queryDockerSocket(`/containers/${id}/json`);
     if (statusCode === 200) {
@@ -1747,6 +2168,26 @@ app.get('/api/containers/:id/inspect', requireAuth, async (req, res) => {
   } catch (err: any) {
     return res.status(400).json({ error: `Не удалось получить данные контейнера: ${err.message}` });
   }
+});
+
+app.get('/api/containers/:id/rdp-credentials', requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  if (!isValidContainerSelector(id)) return res.status(400).json({ error: 'Некорректный идентификатор контейнера.' });
+  const credentialId = findRdpCredentialId(id);
+  const credential = credentialId ? rdpCredentials.get(credentialId) : undefined;
+  if (!credential) return res.status(404).json({ error: 'Для этого контейнера нет сохранённых RDP-учётных данных.' });
+  try {
+    const result = await queryDockerSocket(`/containers/${encodeURIComponent(credentialId!)}/json`);
+    if (result.statusCode !== 200) {
+      rdpCredentials.delete(credentialId!);
+      try { saveRdpCredentials(); } catch { /* best effort */ }
+      return res.status(404).json({ error: 'Контейнер больше не существует.' });
+    }
+  } catch {
+    return res.status(503).json({ error: 'Не удалось проверить состояние контейнера в Docker.' });
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ username: credential.username, password: credential.password, port: credential.port, createdAt: credential.createdAt });
 });
 
 // 5c. Autostart (restart policy) management
@@ -1830,6 +2271,7 @@ app.post('/api/autostarts/bulk', requireAdmin, async (req, res) => {
 
 app.post('/api/autostarts/:id', requireAdmin, async (req, res) => {
   const { id } = req.params;
+  if (!isValidContainerSelector(id)) return res.status(400).json({ error: 'Некорректный идентификатор контейнера.' });
   const { policy } = req.body || {};
   if (!RESTART_POLICIES.includes(policy)) {
     return res.status(400).json({ error: `Недопустимая политика: "${policy}". Допустимо: ${RESTART_POLICIES.join(', ')}` });
@@ -1850,6 +2292,7 @@ app.post('/api/autostarts/:id', requireAdmin, async (req, res) => {
 
 app.delete('/api/autostarts/:id', requireAdmin, async (req, res) => {
   const { id } = req.params;
+  if (!isValidContainerSelector(id)) return res.status(400).json({ error: 'Некорректный идентификатор контейнера.' });
   try {
     const { statusCode, data } = await queryDockerSocket(`/containers/${id}/update`, 'POST', {
       RestartPolicy: { Name: 'no', MaximumRetryCount: 0 },
@@ -1867,221 +2310,260 @@ app.delete('/api/autostarts/:id', requireAdmin, async (req, res) => {
 // 6. Historical telemetry metrics
 app.get('/api/stats/history', requireAuth, (req, res) => {
   res.json({
-    history: telemetryHistory,
+    enabled: appConfig.statsEnabled,
+    history: appConfig.statsEnabled ? telemetryHistory : [],
   });
 });
 
 // 7. Settings and Docker Config
 app.get('/api/config', requireAuth, (req, res) => {
-  res.json(appConfig);
+  res.json(publicConfig(isAdminRequest(req)));
 });
 
 // Regenerate panel API key (used for node integration)
+app.get('/api/config/api-key', requireAdmin, (_req, res) => {
+  res.json({ apiKey: appConfig.apiKey || null });
+});
+
 app.post('/api/config/api-key', requireAdmin, (_req, res) => {
+  const previousKey = appConfig.apiKey;
   appConfig.apiKey = crypto.randomBytes(24).toString('hex');
-  saveAppConfig();
+  try {
+    saveAppConfig();
+  } catch {
+    appConfig.apiKey = previousKey;
+    return res.status(500).json({ error: 'Не удалось сохранить новый API-ключ.' });
+  }
   recordEvent('config', 'API ключ интегрии перегенерирован');
   res.json({ success: true, apiKey: appConfig.apiKey, message: 'API ключ обновлён. Обновите его в подключённых узлах.' });
 });
 
 app.post('/api/config', requireAdmin, (req, res) => {
   const body = req.body || {};
-  const protectedKeys = new Set(['apiKey']);
-  // Whitelist-style update: apply only known keys
-  for (const key of Object.keys(body)) {
-    if (protectedKeys.has(key)) continue;
-    if (key in appConfig) {
-      appConfig[key] = body[key];
-    }
+  const previous = { ...appConfig };
+  const error = applyConfigPatch(body, false);
+  if (error) return res.status(400).json({ error });
+  try {
+    saveAppConfig();
+  } catch {
+    appConfig = previous;
+    return res.status(500).json({ error: 'Не удалось записать настройки на диск.' });
   }
-  // Normalise numeric/bool fields
-  if (appConfig.maxHistoryPoints) appConfig.maxHistoryPoints = Math.max(5, Math.min(200, Number(appConfig.maxHistoryPoints) || 40));
-  if (appConfig.defaultRamMb) appConfig.defaultRamMb = Math.max(256, Number(appConfig.defaultRamMb) || 2048);
-  if (appConfig.defaultCpuCores) appConfig.defaultCpuCores = Math.max(1, Number(appConfig.defaultCpuCores) || 2);
-  for (const b of ['autoDetectNoVnc', 'compactMode', 'animationsEnabled', 'enableEventJournal', 'enableGpuTelemetry', 'statsEnabled', 'enableAutoUpdateCheck', 'autoOpenNovnc', 'swapAutoCleanup', 'networkPollingEnabled']) {
-    appConfig[b] = Boolean(appConfig[b]);
-  }
-  saveAppConfig();
   recordEvent('config', 'Настройки панели обновлены');
   res.json({ success: true, config: appConfig });
 });
 
 // 8. FULL AUTOMATED Deploy OS Container with FREE PORT AUTO-DISCOVERY
 app.post('/api/containers/create', requireAdmin, async (req, res) => {
-  const { osType, containerName, vncPort, ramMb, cpuCores, resolution, restartPolicy } = req.body;
-  // Deploy from arbitrary/custom image (overrides template mapping)
-  let customImageName: string | null = null;
-  let customWebPort: number | null = null;
-  let customVncPort: number | null = null;
-  if (req.body.image) {
-    customImageName = String(req.body.image).trim();
-    customWebPort = req.body.webPort ? parseInt(req.body.webPort, 10) : null;
-    customVncPort = req.body.vncPortInternal ? parseInt(req.body.vncPortInternal, 10) : null;
+  const body = req.body || {};
+  const osType = String(body.osType || appConfig.defaultOsTemplate || 'ubuntu');
+  const supportedOs = new Set(['ubuntu', 'debian', 'kali', 'alpine', 'custom', 'windows-xp', 'windows-7', 'windows-8', 'windows-10', 'windows-11']);
+  if (!supportedOs.has(osType)) return res.status(400).json({ error: 'Неизвестный шаблон ОС.' });
+
+  const parseIntField = (value: unknown, fallback: number) => {
+    if (value === undefined || value === null || value === '') return fallback;
+    const n = Number(value);
+    return Number.isInteger(n) ? n : NaN;
+  };
+  const requestedPort = parseIntField(body.vncPort, 6082);
+  const ramMbVal = parseIntField(body.ramMb, Number(appConfig.defaultRamMb) || 2048);
+  const cpuVal = parseIntField(body.cpuCores, Number(appConfig.defaultCpuCores) || 2);
+  const userRdpPort = body.rdpPort === undefined || body.rdpPort === '' ? null : parseIntField(body.rdpPort, NaN);
+  if (!Number.isInteger(requestedPort) || requestedPort < 1 || requestedPort > 65335) {
+    return res.status(400).json({ error: 'Порт noVNC должен быть числом от 1 до 65335, чтобы оставить место для дополнительных портов.' });
+  }
+  if (!Number.isInteger(ramMbVal) || ramMbVal < 256 || ramMbVal > 262144) {
+    return res.status(400).json({ error: 'RAM должна быть в диапазоне 256–262144 МБ.' });
+  }
+  if (!Number.isInteger(cpuVal) || cpuVal < 1 || cpuVal > 128) {
+    return res.status(400).json({ error: 'Число ядер CPU должно быть в диапазоне 1–128.' });
+  }
+  if (userRdpPort !== null && (!Number.isInteger(userRdpPort) || userRdpPort < 1 || userRdpPort > 65535)) {
+    return res.status(400).json({ error: 'RDP-порт должен быть числом от 1 до 65535.' });
+  }
+  if (osType === 'alpine' && userRdpPort !== null) {
+    return res.status(400).json({ error: 'Встроенный шаблон Alpine не поддерживает RDP.' });
   }
 
-  const requestedPort = parseInt(vncPort, 10) || 6082;
-  const actualPort = await getAvailablePort(requestedPort);
-  const actualVncPort = await getAvailablePort(actualPort + 100);
+  const restartPolicy = String(body.restartPolicy || appConfig.defaultRestartPolicy || 'no');
+  if (!RESTART_POLICIES.includes(restartPolicy)) return res.status(400).json({ error: 'Недопустимая политика автозапуска.' });
+  const resolution = String(body.resolution || appConfig.defaultResolution || '1920x1080');
+  if (!/^\d{3,5}x\d{3,5}$/.test(resolution)) return res.status(400).json({ error: 'Некорректное разрешение экрана.' });
 
-  const name = containerName || `${osType || appConfig.defaultOsTemplate || 'ubuntu'}-desktop-${Math.floor(Math.random() * 900 + 100)}`;
+  const customImageName = body.image ? String(body.image).trim() : '';
+  if (osType === 'custom' && !customImageName) return res.status(400).json({ error: 'Для пользовательского шаблона укажите Docker-образ.' });
+  if (customImageName && !/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,254}$/.test(customImageName)) {
+    return res.status(400).json({ error: 'Некорректное имя Docker-образа.' });
+  }
+  const name = String(body.containerName || `${osType}-desktop-${Math.floor(Math.random() * 900 + 100)}`).trim();
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(name)) {
+    return res.status(400).json({ error: 'Имя контейнера: 1–64 символа, буквы, цифры, точка, дефис и подчёркивание.' });
+  }
 
-  let image = 'accetto/ubuntu-vnc-xfce-g3';
   const windowsVersions: Record<string, string> = { 'windows-xp': 'xp', 'windows-7': '7u', 'windows-8': '8e', 'windows-10': '10', 'windows-11': '11' };
   const windowsVersion = customImageName ? '' : windowsVersions[osType] || '';
-  if (customImageName) {
-    image = customImageName;
-  } else {
-    if (windowsVersion) image = 'dockurr/windows:6.04';
-    if (osType === 'ubuntu') image = 'accetto/ubuntu-vnc-xfce-g3';
-    if (osType === 'debian') image = 'ghcr.io/linuxserver/webtop:debian-xfce';
-    if (osType === 'kali') image = 'kasmweb/kali-rolling-desktop:1.16.0';
-    if (osType === 'alpine') image = 'ghcr.io/linuxserver/webtop:alpine-kde';
+  const isWindows = Boolean(windowsVersion);
+  let image = customImageName;
+  if (!image) {
+    if (isWindows) image = 'dockurr/windows:6.04';
+    else if (osType === 'ubuntu') image = 'accetto/ubuntu-vnc-xfce-g3';
+    else if (osType === 'debian') image = 'ghcr.io/linuxserver/webtop:debian-xfce';
+    else if (osType === 'kali') image = 'kasmweb/kali-rolling-desktop:1.16.0';
+    else if (osType === 'alpine') image = 'ghcr.io/linuxserver/webtop:alpine-kde';
   }
 
-  // dockur Windows VM: VERSION + RAM/CPU + GPU + virtio drivers + KVM devices
-  const isWindows = Boolean(windowsVersion);
-  const ramMbVal = parseInt(ramMb, 10) || appConfig.defaultRamMb || 2048;
-  const ramGb = Math.max(1, Math.ceil(ramMbVal / 1024));
-  const cpuVal = parseInt(cpuCores, 10) || appConfig.defaultCpuCores || 2;
-  let extraEnv = '';
+  const customWebPort = body.webPort === undefined ? null : parseIntField(body.webPort, NaN);
+  const customVncPort = body.vncPortInternal === undefined ? null : parseIntField(body.vncPortInternal, NaN);
+  if (customImageName && (
+    customWebPort === null || customVncPort === null ||
+    !Number.isInteger(customWebPort) || customWebPort < 1 || customWebPort > 65535 ||
+    !Number.isInteger(customVncPort) || customVncPort < 1 || customVncPort > 65535
+  )) {
+    return res.status(400).json({ error: 'Для пользовательского образа укажите корректные внутренние web- и VNC-порты.' });
+  }
+
+  let actualPort: number;
+  let actualVncPort: number;
+  try {
+    actualPort = await getAvailablePort(requestedPort, 65335);
+    actualVncPort = await getAvailablePort(actualPort + 100, 65435);
+  } catch (err: any) {
+    return res.status(503).json({ error: err.message });
+  }
+  const imgPorts = customImageName
+    ? { web: customWebPort!, vnc: customVncPort! }
+    : getImagePorts(image);
+  const rdpSupported = ['ubuntu', 'debian', 'kali', ...Object.keys(windowsVersions)].includes(osType) && !customImageName;
+  let rdpHostPort: number | null = null;
+  try {
+    if (userRdpPort !== null) rdpHostPort = await getAvailablePort(userRdpPort);
+    else if (isWindows || rdpSupported) rdpHostPort = await getAvailablePort(actualVncPort + 100);
+  } catch (err: any) {
+    return res.status(503).json({ error: err.message });
+  }
+  const rdpUsername = rdpHostPort && !isWindows && rdpSupported ? LINUX_RDP_USERS[osType] : undefined;
+  const rdpPassword = rdpUsername ? crypto.randomBytes(24).toString('hex') : undefined;
+
   let gpuEnabled = false;
   let gpuType: 'nvidia' | 'dri' | null = null;
-  let extraDevices = '';
-  let extraVolumes = '';
-  let rdpHostPort: number | null = null;
-  const userRdpPort = parseInt(req.body.rdpPort, 10);
-  const userRdpPortValid = userRdpPort >= 1 && userRdpPort <= 65535;
-  const winDeviceList: string[] = [];
+  const devices: string[] = [];
+  let storageDir: string | null = null;
   if (isWindows) {
-    const kvmTunDevices = ['/dev/kvm', '/dev/net/tun'];
     gpuType = hostGpuType();
-    const driDevices = gpuType === 'dri' ? ['/dev/dri/card0', '/dev/dri/renderD128'] : [];
-    for (const dev of [...kvmTunDevices, ...driDevices]) {
-      if (fs.existsSync(dev) && !winDeviceList.includes(dev)) {
-        winDeviceList.push(dev);
-        extraDevices += ` --device=${dev}`;
-      }
+    for (const dev of ['/dev/kvm', '/dev/net/tun', ...(gpuType === 'dri' ? ['/dev/dri/card0', '/dev/dri/renderD128'] : [])]) {
+      if (fs.existsSync(dev) && !devices.includes(dev)) devices.push(dev);
     }
-    gpuEnabled = req.body.gpu === true || (req.body.gpu !== false && !!gpuType);
+    gpuEnabled = body.gpu === true;
     if (gpuEnabled) {
       const gpuError = await assertGpuSupported(image, gpuType);
       if (gpuError) return res.status(400).json({ error: gpuError });
     }
-    if (gpuEnabled && gpuType === 'nvidia') {
-      extraDevices += ' --gpus all';
-    }
-    extraEnv = ` -e VERSION=${windowsVersion} -e RAM_SIZE=${ramGb}G -e CPU_CORES=${cpuVal} -e GPU=${gpuEnabled ? 'Y' : 'N'} -e DRIVERS=https://fedoraproject.org/wiki/Windows_Virtio_Drivers`;
-    extraDevices += ' --cap-add NET_ADMIN --stop-timeout 120';
-    const storageDir = path.join(dataDir, 'win-storage', name);
+    storageDir = path.join(dataDir, 'win-storage', name);
     try {
       fs.mkdirSync(storageDir, { recursive: true });
-    } catch { /* host fs may be readonly */ }
-    seedWindowsIsoCache(storageDir, windowsVersion);
-    extraVolumes = ` -v "${storageDir}:/storage"`;
-    rdpHostPort = userRdpPortValid ? await getAvailablePort(userRdpPort) : await getAvailablePort(actualVncPort + 100);
-  } else if (userRdpPortValid) {
-    rdpHostPort = await getAvailablePort(userRdpPort);
+      seedWindowsIsoCache(storageDir, windowsVersion);
+    } catch (err: any) {
+      return res.status(500).json({ error: `Не удалось подготовить хранилище Windows: ${err.message}` });
+    }
   }
 
-  // Different images expose noVNC/VNC on different container ports
-  const imgPorts =
-    customImageName && customWebPort && customVncPort
-      ? { web: customWebPort, vnc: customVncPort }
-      : getImagePorts(image);
+  const env = [
+    `RESOLUTION=${resolution}`,
+    ...(isWindows ? [
+      `VERSION=${windowsVersion}`,
+      `RAM_SIZE=${Math.max(1, Math.ceil(ramMbVal / 1024))}G`,
+      `CPU_CORES=${cpuVal}`,
+      `GPU=${gpuEnabled ? 'Y' : 'N'}`,
+      'DRIVERS=https://fedoraproject.org/wiki/Windows_Virtio_Drivers',
+      ...(gpuEnabled && gpuType === 'nvidia' ? ['NVIDIA_VISIBLE_DEVICES=all', 'NVIDIA_DRIVER_CAPABILITIES=all'] : []),
+    ] : []),
+  ];
+  const exposedPorts: Record<string, object> = {
+    [`${imgPorts.web}/tcp`]: {},
+    [`${imgPorts.vnc}/tcp`]: {},
+    ...(rdpHostPort ? { '3389/tcp': {} } : {}),
+  };
+  const restart = { Name: restartPolicy, MaximumRetryCount: restartPolicy === 'on-failure' ? 5 : 0 };
+  const createBody = {
+    Image: image,
+    Env: env,
+    Labels: { 'io.fixcat.os': osType },
+    ExposedPorts: exposedPorts,
+    HostConfig: {
+      RestartPolicy: restart,
+      PortBindings: {
+        [`${imgPorts.web}/tcp`]: [{ HostPort: String(actualPort) }],
+        [`${imgPorts.vnc}/tcp`]: [{ HostPort: String(actualVncPort) }],
+        ...(rdpHostPort ? { '3389/tcp': [{ HostPort: String(rdpHostPort) }] } : {}),
+      },
+      Memory: ramMbVal * 1024 * 1024,
+      NanoCpus: cpuVal * 1_000_000_000,
+      ...(isWindows ? {
+        CapAdd: ['NET_ADMIN'],
+        StopTimeout: 120,
+        ...(storageDir ? { Binds: [`${storageDir}:/storage`] } : {}),
+        ...(devices.length ? { Devices: devices.map((d) => ({ PathOnHost: d, PathInContainer: d, CgroupPermissions: 'mrw' })) } : {}),
+        ...(gpuEnabled && gpuType === 'nvidia' ? { DeviceRequests: [{ Driver: 'nvidia', Count: -1, Capabilities: [['gpu']] }] } : {}),
+      } : {}),
+    },
+  };
+  const dockerCommand = `docker run -d --name ${name} -p ${actualPort}:${imgPorts.web} -p ${actualVncPort}:${imgPorts.vnc}${rdpHostPort ? ` -p ${rdpHostPort}:3389/tcp` : ''} --memory=${ramMbVal}m --cpus=${cpuVal} ${image}`;
 
-  const memArg = isWindows ? `${ramGb}g` : `${ramMbVal}m`;
-  const dockerRunCmd = `docker run -d --restart=${restartPolicy || appConfig.defaultRestartPolicy || 'no'} --name ${name} -p ${actualPort}:${imgPorts.web} -p ${actualVncPort}:${imgPorts.vnc}${rdpHostPort ? ` -p ${rdpHostPort}:3389/tcp` : ''} -e RESOLUTION=${resolution || appConfig.defaultResolution || '1920x1080'}${extraEnv} --memory=${memArg} --cpus=${cpuVal}${extraDevices}${extraVolumes} --label io.fixcat.os=${osType || 'custom'} ${image}`;
-
-  exec(dockerRunCmd, async (error, stdout, stderr) => {
-    if (!error && stdout) {
-      const containerId = stdout.trim();
-      portRegistry.set(containerId, { name, port: actualPort, restart: restartPolicy || appConfig.defaultRestartPolicy || 'no', managed: true });
-      savePortRegistry();
-      recordEvent(customImageName ? 'custom-create' : 'create', `Запущен контейнер «${name}» (${image})`, containerId, containerId);
-      if (rdpHostPort && !isWindows) bootstrapLinuxRdp(containerId, osType);
-      return res.json({
-        success: true,
-        containerId,
-        containerName: name,
-        assignedPort: actualPort,
-        dockerCommand: dockerRunCmd,
-        message: `Операционная система "${name}" успешно создана и запущен контейнер на свободном порту :${actualPort}!`,
+  try {
+    let created = await queryDockerSocket(`/containers/create?name=${encodeURIComponent(name)}`, 'POST', createBody);
+    if (created.statusCode === 404) {
+      const pulled = await queryDockerSocket(`/images/create?fromImage=${encodeURIComponent(image)}`, 'POST', undefined, 15 * 60 * 1000);
+      if (pulled.statusCode >= 300) {
+        return res.status(502).json({ error: pulled.data?.message || `Не удалось загрузить образ ${image}.`, dockerCommand });
+      }
+      created = await queryDockerSocket(`/containers/create?name=${encodeURIComponent(name)}`, 'POST', createBody);
+    }
+    if (created.statusCode >= 300 || !created.data?.Id) {
+      return res.status(created.statusCode >= 400 && created.statusCode < 600 ? created.statusCode : 502).json({
+        error: created.data?.message || `Docker не смог создать контейнер «${name}».`,
+        dockerCommand,
       });
     }
 
-    try {
-      const socketExists = fs.existsSync(appConfig.dockerSocketPath) || Boolean(appConfig.dockerTcpHost);
-      if (socketExists) {
-        const createBody = {
-          Image: image,
-          Env: [
-            ...(isWindows
-              ? [
-                  `VERSION=${windowsVersion}`,
-                  `RAM_SIZE=${ramGb}G`,
-                  `CPU_CORES=${cpuVal}`,
-                  `GPU=${gpuEnabled ? 'Y' : 'N'}`,
-                  'DRIVERS=https://fedoraproject.org/wiki/Windows_Virtio_Drivers',
-                  ...(gpuEnabled && gpuType === 'nvidia' ? ['NVIDIA_VISIBLE_DEVICES=all', 'NVIDIA_DRIVER_CAPABILITIES=all', 'GPU=Y'] : []),
-                ]
-              : []),
-            `RESOLUTION=${resolution || appConfig.defaultResolution || '1920x1080'}`,
-          ],
-          Labels: { 'io.fixcat.os': osType || 'custom' },
-          ExposedPorts: {
-            [`${imgPorts.web}/tcp`]: {},
-            [`${imgPorts.vnc}/tcp`]: {},
-            ...(rdpHostPort ? { '3389/tcp': {} } : {}),
-          },
-          HostConfig: {
-            RestartPolicy: { Name: restartPolicy || appConfig.defaultRestartPolicy || 'no', MaximumRetryCount: (restartPolicy || appConfig.defaultRestartPolicy || 'no') === 'on-failure' ? 5 : 0 },
-            PortBindings: {
-              [`${imgPorts.web}/tcp`]: [{ HostPort: String(actualPort) }],
-              [`${imgPorts.vnc}/tcp`]: [{ HostPort: String(actualVncPort) }],
-              ...(rdpHostPort ? { '3389/tcp': [{ HostPort: String(rdpHostPort) }] } : {}),
-            },
-            Memory: ramMbVal * 1024 * 1024,
-            ...(isWindows && winDeviceList.length ? { Devices: winDeviceList.map((d) => ({ PathOnHost: d, PathInContainer: d, CgroupPermissions: 'mrw' })) } : {}),
-            ...(isWindows && gpuEnabled && gpuType === 'nvidia' ? { DeviceRequests: [{ Driver: 'nvidia', Count: -1, Capabilities: [['gpu']] }] } : {}),
-          },
-        };
-
-        let createRes = await queryDockerSocket(`/containers/create?name=${name}`, 'POST', createBody);
-
-        if (createRes.statusCode === 404) {
-          try {
-            await queryDockerSocket(`/images/create?fromImage=${encodeURIComponent(image)}`, 'POST');
-            createRes = await queryDockerSocket(`/containers/create?name=${name}`, 'POST', createBody);
-          } catch {
-            // Pull error
-          }
-        }
-
-        if (createRes.statusCode < 300 && createRes.data?.Id) {
-          await queryDockerSocket(`/containers/${createRes.data.Id}/start`, 'POST');
-          portRegistry.set(createRes.data.Id, { name, port: actualPort, restart: restartPolicy || appConfig.defaultRestartPolicy || 'no', managed: true });
-          savePortRegistry();
-          recordEvent(customImageName ? 'custom-create' : 'create', `Запущен контейнер «${name}» (${image})`, createRes.data.Id, createRes.data.Id);
-          if (rdpHostPort && !isWindows) bootstrapLinuxRdp(createRes.data.Id, osType);
-          return res.json({
-            success: true,
-            containerId: createRes.data.Id,
-            containerName: name,
-            assignedPort: actualPort,
-            dockerCommand: dockerRunCmd,
-            message: `ОС "${name}" успешно создана и запущена в Docker на порту :${actualPort}!`,
-          });
-        }
+    const containerId = created.data.Id;
+    if (rdpUsername && rdpPassword) {
+      rdpCredentials.set(containerId, { username: rdpUsername, password: rdpPassword, port: rdpHostPort!, createdAt: new Date().toISOString() });
+      try {
+        saveRdpCredentials();
+      } catch {
+        rdpCredentials.delete(containerId);
+        await queryDockerSocket(`/containers/${encodeURIComponent(containerId)}?force=1`, 'DELETE').catch(() => {});
+        return res.status(500).json({ error: 'Не удалось безопасно сохранить RDP-учётные данные; контейнер отменён.', dockerCommand });
       }
-    } catch (err: any) {
-      // Socket error
+    }
+    const started = await queryDockerSocket(`/containers/${encodeURIComponent(containerId)}/start`, 'POST');
+    if (started.statusCode >= 300) {
+      await queryDockerSocket(`/containers/${encodeURIComponent(containerId)}?force=1`, 'DELETE').catch(() => {});
+      if (rdpCredentials.delete(containerId)) {
+        try { saveRdpCredentials(); } catch { /* best effort */ }
+      }
+      return res.status(started.statusCode).json({ error: started.data?.message || 'Контейнер создан, но не запустился.', dockerCommand });
     }
 
-    return res.status(400).json({
-      error: error?.message || stderr || 'Не удалось связаться с сокетом Docker на хосте.',
-      dockerCommand: dockerRunCmd,
+    portRegistry.set(containerId, { name, port: actualPort, restart: restartPolicy, managed: true });
+    savePortRegistry();
+    recordEvent(customImageName ? 'custom-create' : 'create', `Запущен контейнер «${name}» (${image})`, containerId, containerId);
+    if (rdpHostPort && !isWindows && rdpSupported && rdpPassword) {
+      void bootstrapLinuxRdp(containerId, osType, rdpPassword);
+    }
+    return res.json({
+      success: true,
+      containerId,
+      containerName: name,
+      assignedPort: actualPort,
+      assignedRdpPort: rdpHostPort,
+      rdpCredentials: rdpUsername && rdpPassword ? { username: rdpUsername, password: rdpPassword } : undefined,
+      dockerCommand,
+      message: `Операционная система «${name}» создана и запущена на порту :${actualPort}.`,
     });
-  });
+  } catch (err: any) {
+    return res.status(502).json({ error: err?.message || 'Не удалось связаться с Docker API.', dockerCommand });
+  }
 });
 
 // ==================== Remote Nodes (Узлы) ====================
@@ -2093,6 +2575,7 @@ interface NodeItem {
   name: string;
   ip: string;
   port: number;
+  protocol?: 'http' | 'https';
   apiKey: string;
   createdAt: string;
 }
@@ -2123,11 +2606,14 @@ function loadNodes() {
   }
 }
 
-function saveNodes() {
+function saveNodes(): boolean {
   try {
     fs.mkdirSync(dataDir, { recursive: true });
-    fs.writeFileSync(nodesFile, JSON.stringify(nodes, null, 2), 'utf-8');
-  } catch { /* ignore */ }
+    savePrivateJson(nodesFile, nodes);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 loadNodes();
@@ -2176,7 +2662,8 @@ function rewriteContainerHosts(containers: any[], nodeIp: string): any[] {
 
 function remoteRequest(node: NodeItem, pathStr: string, method = 'GET', body?: any): Promise<{ statusCode: number; data: any }> {
   return new Promise((resolve, reject) => {
-    const req = http.request(
+    const client = node.protocol === 'https' ? https : http;
+    const req = client.request(
       {
         hostname: node.ip,
         port: node.port || 3000,
@@ -2254,15 +2741,39 @@ app.get('/api/nodes', requireAdmin, (_req, res) => {
 // POST /api/nodes — add a new node
 app.post('/api/nodes', requireAdmin, async (req, res) => {
   const { name, ip, port, apiKey } = req.body;
+  const protocol = req.body?.protocol === undefined ? 'https' : req.body.protocol;
   if (!ip || !apiKey) {
     return res.status(400).json({ error: 'IP и API ключ обязательны.' });
   }
+  const nodeHost = typeof ip === 'string' ? ip.trim().replace(/^\[|\]$/g, '') : '';
+  const nodePort = port === undefined || port === '' ? 3000 : Number(port);
+  const hostIsDomain = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(?:\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?))*\.?$/.test(nodeHost);
+  if (!nodeHost || (net.isIP(nodeHost) === 0 && !hostIsDomain)) {
+    return res.status(400).json({ error: 'Укажите корректный IP-адрес или имя узла.' });
+  }
+  if (!Number.isInteger(nodePort) || nodePort < 1 || nodePort > 65535) {
+    return res.status(400).json({ error: 'Порт узла должен быть числом от 1 до 65535.' });
+  }
+  if (protocol !== 'http' && protocol !== 'https') {
+    return res.status(400).json({ error: 'Протокол узла должен быть http или https.' });
+  }
+  if (typeof apiKey !== 'string' || !/^[a-f0-9]{48,256}$/i.test(apiKey.trim())) {
+    return res.status(400).json({ error: 'Формат API-ключа узла некорректен.' });
+  }
+  if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.trim().length > 80 || /[\0\r\n]/.test(name))) {
+    return res.status(400).json({ error: 'Имя узла должно содержать от 1 до 80 символов.' });
+  }
+  if (nodes.length >= 32) return res.status(400).json({ error: 'Достигнут лимит подключённых узлов (32).' });
+  if (nodes.some((node) => node.ip === nodeHost && node.port === nodePort)) {
+    return res.status(409).json({ error: 'Этот узел уже добавлен.' });
+  }
   const testNode: NodeItem = {
     id: '',
-    name: name || `node-${ip}`,
-    ip: String(ip).trim(),
-    port: Number(port) || 3000,
-    apiKey: String(apiKey).trim(),
+    name: (typeof name === 'string' && name.trim()) || `node-${nodeHost}`,
+    ip: nodeHost,
+    port: nodePort,
+    protocol,
+    apiKey: apiKey.trim(),
     createdAt: new Date().toISOString(),
   };
 
@@ -2279,7 +2790,10 @@ app.post('/api/nodes', requireAdmin, async (req, res) => {
     testNode.id = `node-${crypto.randomBytes(6).toString('hex')}`;
     testNode.name = name || data.hostname || testNode.ip;
     nodes.push(testNode);
-    saveNodes();
+    if (!saveNodes()) {
+      nodes.pop();
+      return res.status(500).json({ error: 'Не удалось сохранить узел в базе панели.' });
+    }
     recordEvent('node-add', `Добавлен узел «${testNode.name}» (${testNode.ip}:${testNode.port})`);
     await refreshNodeStatus(testNode);
     res.json({
@@ -2298,7 +2812,10 @@ app.delete('/api/nodes/:id', requireAdmin, (req, res) => {
   const idx = nodes.findIndex((n) => n.id === id);
   if (idx === -1) return res.status(404).json({ error: 'Узел не найден.' });
   const removed = nodes.splice(idx, 1)[0];
-  saveNodes();
+  if (!saveNodes()) {
+    nodes.splice(idx, 0, removed);
+    return res.status(500).json({ error: 'Не удалось сохранить изменения списка узлов.' });
+  }
   nodeStatuses.delete(removed.id);
   recordEvent('node-remove', `Узел «${removed.name}» удалён`);
   res.json({ success: true, message: `Узел «${removed.name}» удалён.` });
@@ -2329,16 +2846,31 @@ app.post('/api/nodes/:id/proxy', requireAdmin, async (req, res) => {
   if (!targetPath || typeof targetPath !== 'string') {
     return res.status(400).json({ error: 'Укажите path.' });
   }
-  // Validate path is in whitelist (reject traversal attempts)
-  if (targetPath.includes('..')) {
+  const requestMethod = typeof method === 'string' ? method.toUpperCase() : '';
+  if (!['GET', 'POST', 'PUT', 'DELETE'].includes(requestMethod)) {
+    return res.status(400).json({ error: 'Недопустимый HTTP-метод прокси.' });
+  }
+  if (targetPath.length > 512 || !targetPath.startsWith('/api/') || targetPath.startsWith('//') || /[\0\r\n\\#]/.test(targetPath)) {
     return res.status(403).json({ error: 'Недопустимый путь.' });
   }
-  const allowed = PROXY_PATH_WHITELIST.some((prefix) => targetPath.startsWith(prefix) && targetPath.length < 120);
+  let parsedPath: URL;
+  try {
+    parsedPath = new URL(targetPath, 'http://fixcat.invalid');
+    const segments = parsedPath.pathname.split('/').map((segment) => decodeURIComponent(segment));
+    if (parsedPath.origin !== 'http://fixcat.invalid' || segments.some((segment) => segment === '.' || segment === '..')) {
+      return res.status(403).json({ error: 'Недопустимый путь.' });
+    }
+  } catch {
+    return res.status(400).json({ error: 'Некорректный путь прокси.' });
+  }
+  const allowed = PROXY_PATH_WHITELIST.some((prefix) =>
+    parsedPath.pathname === prefix || parsedPath.pathname.startsWith(`${prefix}/`)
+  );
   if (!allowed) {
     return res.status(403).json({ error: `Путь "${targetPath}" не разрешён для проксирования.` });
   }
   try {
-    const result = await remoteRequest(node, targetPath, method.toUpperCase(), body);
+    const result = await remoteRequest(node, targetPath, requestMethod, body);
     if (result.data && targetPath.startsWith('/api/containers') && Array.isArray(result.data.containers)) {
       result.data.containers = rewriteContainerHosts(result.data.containers, node.ip);
     }
@@ -2349,7 +2881,7 @@ app.post('/api/nodes/:id/proxy', requireAdmin, async (req, res) => {
 });
 
 // --- INSTALLER & MODULES ROUTES (Fixcat installer engine) ---
-registerInstallerRoutes(app, { allowBootstrapOrAdmin });
+registerInstallerRoutes(app, { requireAuth, requireAdmin });
 registerHardwareRoutes(app, { requireAuth, requireAdmin, recordEvent });
 
 // --- Panel & Component Update ---
@@ -2410,10 +2942,9 @@ app.post('/api/update/panel', requireAdmin, async (_req, res) => {
   const channel = (appConfig.updateChannel || 'main').replace(/[^a-zA-Z0-9._-]/g, '');
   const projectRoot = __dirname;
   const script = `
-cd "${projectRoot}" && echo "--- git pull origin/${channel} ---" && \
-git checkout ${channel} 2>/dev/null && \
-git fetch origin ${channel} && \
-git reset --hard origin/${channel} && \
+  cd "${projectRoot}" && echo "--- git pull origin/${channel} ---" && \
+  git fetch origin ${channel} && \
+  git merge --ff-only FETCH_HEAD && \
 echo "--- npm install ---" && \
 npm install --no-audit --no-fund && \
 echo "--- vite build ---" && \
@@ -2466,7 +2997,7 @@ app.post('/api/update/restart', requireAdmin, async (_req, res) => {
   try {
     const hasSystemctl = execSyncSafe('command -v systemctl 2>/dev/null || echo no').trim();
     if (hasSystemctl === 'systemctl') {
-      const out = execSyncSafe('systemctl restart fixcat-os-manager 2>&1 || echo systemctl-restart-sent');
+      const out = execSyncSafe('systemctl restart fixcat.service 2>&1 || echo systemctl-restart-sent');
       res.json({ success: true, method: 'systemctl', message: 'Панель перезапущена', output: out });
       process.exit(0);
       return;
@@ -2540,7 +3071,7 @@ const AI_TOOLS: AiTool[] = [
   { name: 'list_images', description: 'Список локальных Docker-образов', permission: 'read', method: 'GET', path: '/api/images', params: [] },
 
   // --- Дашборд / мониторинг ---
-  { name: 'system_info', description: 'Информация о хосте: CPU, RAM, GPU, диск, сеть, версия панели, API-ключ', permission: 'read', method: 'GET', path: '/api/system', params: [] },
+  { name: 'system_info', description: 'Информация о хосте: CPU, RAM, GPU, диск, сеть и версия панели', permission: 'read', method: 'GET', path: '/api/system', params: [] },
   { name: 'docker_info', description: 'Параметры Docker Engine: версия, ядро, число контейнеров', permission: 'read', method: 'GET', path: '/api/docker/info', params: [] },
   { name: 'stats_history', description: 'История метрик (CPU/RAM/GPU/диск)', permission: 'read', method: 'GET', path: '/api/stats/history', params: [] },
   { name: 'events', description: 'Журнал событий панели и Docker за последнее время', permission: 'read', method: 'GET', path: '/api/events', params: [] },
@@ -2705,8 +3236,11 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Fixcat OS Manager] Server running on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, BIND_HOST, () => {
+    console.log(`[Fixcat OS Manager] Server running on http://${BIND_HOST}:${PORT}`);
+    if (process.env.NODE_ENV === 'production' && BIND_HOST !== '127.0.0.1' && BIND_HOST !== '::1') {
+      console.warn('[Fixcat OS Manager] HTTP is unencrypted. Use HTTPS termination or bind to loopback behind a trusted reverse proxy.');
+    }
     loadPortRegistry();
     fetchAndReconcile().catch(() => {});
   });

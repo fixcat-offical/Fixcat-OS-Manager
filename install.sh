@@ -316,7 +316,7 @@ fi
 
 step "6/9 — Модули панели (образы ОС)"
 if [[ "$PRELOAD_OS" == "1" ]] && command -v docker >/dev/null 2>&1; then
-  IMAGES=( "accetto/ubuntu-vnc-xfce-g3:latest" "ghcr.io/linuxserver/webtop:debian-xfce" "kasmweb/kali-rolling-desktop:1.16.0" "ghcr.io/linuxserver/webtop:alpine-kde" "dockurr/windows:latest" )
+  IMAGES=( "accetto/ubuntu-vnc-xfce-g3:latest" "ghcr.io/linuxserver/webtop:debian-xfce" "kasmweb/kali-rolling-desktop:1.16.0" "ghcr.io/linuxserver/webtop:alpine-kde" "dockurr/windows:6.04" )
   for img in "${IMAGES[@]}"; do
     if docker image inspect "$img" >/dev/null 2>&1; then
       ok "Образ уже загружен: $img"
@@ -362,7 +362,6 @@ if [[ -d /run/systemd/system ]]; then
 [Unit]
 Description=Fixcat OS Manager - Web Panel for Virtual OS and Containers
 After=network.target docker.service
-Requires=docker.service
 
 [Service]
 Type=simple

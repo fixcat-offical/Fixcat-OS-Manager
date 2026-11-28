@@ -17,6 +17,7 @@ import {
   XCircle,
   Search,
 } from 'lucide-react';
+import { connectEventStream } from '../lib/eventStream';
 import {
   UbuntuIcon,
   WindowsXPIcon,
@@ -127,37 +128,41 @@ const statusBadge = (m: ModuleItem) => {
 
 interface ModulesViewProps {
   authToken?: string | null;
+  onLaunch?: (moduleId: string) => void;
 }
 
-export const ModulesView: React.FC<ModulesViewProps> = ({ authToken }) => {
+export const ModulesView: React.FC<ModulesViewProps> = ({ authToken, onLaunch }) => {
   const [modules, setModules] = useState<ModuleItem[]>(defaultModules);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [liveStatus, setLiveStatus] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [groupFilter, setGroupFilter] = useState('all');
 
   const fetchModules = useCallback(async () => {
     try {
-      const res = await fetch('/api/modules');
+      const res = await fetch('/api/modules', {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+      });
       if (res.ok) {
         const data = await res.json();
         setModules(data.modules || []);
+        setActionError(null);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setActionError(data.error || 'Не удалось загрузить каталог модулей.');
       }
-    } catch {
-      // ignore
+    } catch (error: any) {
+      setActionError(error?.message || 'Ошибка соединения с сервером.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [authToken]);
 
-  // SSE live updates for module actions
+  // Authenticated live updates for module actions
   useEffect(() => {
-    const es = new EventSource('/api/installer/stream');
-    es.onopen = () => setLiveStatus(true);
-    es.onerror = () => setLiveStatus(false);
-
-    es.onmessage = (event) => {
+    return connectEventStream('/api/installer/stream', authToken, (event) => {
       try {
         const ev = JSON.parse(event.data);
         if (ev.type !== 'module') return;
@@ -176,10 +181,8 @@ export const ModulesView: React.FC<ModulesViewProps> = ({ authToken }) => {
       } catch {
         // ignore
       }
-    };
-
-    return () => es.close();
-  }, [fetchModules]);
+    }, setLiveStatus);
+  }, [authToken, fetchModules]);
 
   useEffect(() => {
     fetchModules();
@@ -187,13 +190,16 @@ export const ModulesView: React.FC<ModulesViewProps> = ({ authToken }) => {
 
   const act = async (id: string, action: 'install' | 'uninstall') => {
     setBusyId(id);
+    setActionError(null);
     try {
-      await fetch(`/api/modules/${id}/${action}`, {
+      const res = await fetch(`/api/modules/${encodeURIComponent(id)}/${action}`, {
         method: 'POST',
         headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
       });
-    } catch {
-      // ignore
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Не удалось выполнить действие: ${action}`);
+    } catch (error: any) {
+      setActionError(error?.message || 'Ошибка соединения с сервером.');
     } finally {
       setBusyId(null);
     }
@@ -276,6 +282,12 @@ export const ModulesView: React.FC<ModulesViewProps> = ({ authToken }) => {
           </div>
         </div>
       </div>
+
+      {actionError && (
+        <div role="alert" className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs">
+          {actionError}
+        </div>
+      )}
 
       {/* Search + group filter */}
       <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2">
@@ -399,7 +411,7 @@ export const ModulesView: React.FC<ModulesViewProps> = ({ authToken }) => {
                       )}
 
                       <button
-                        onClick={() => act(m.id, 'install')}
+                        onClick={() => onLaunch?.(m.id.replace(/^os:/, ''))}
                         disabled={!m.installed || m.kind !== 'image'}
                         title={m.kind === 'image' ? 'Создать контейнер и открыть рабочий стол' : 'Запуск доступен для ОС-образов'}
                         className={`px-3 py-2 rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${

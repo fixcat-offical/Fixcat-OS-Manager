@@ -4,21 +4,12 @@ import {
   ExternalLink,
   Maximize2,
   Minimize2,
-  Tv,
-  RotateCw,
-  Sliders,
-  Keyboard,
-  Power,
-  Pause,
-  Play,
-  Monitor,
   Check,
   Copy,
 } from 'lucide-react';
 import { ContainerItem } from '../types';
 import { copyText } from '../lib/clipboard';
 import { getOSIcon } from './icons/OSIcons';
-import { InteractiveDesktop } from './desktop/InteractiveDesktop';
 
 interface NoVncModalProps {
   container: ContainerItem | null;
@@ -29,9 +20,7 @@ export const NoVncModal: React.FC<NoVncModalProps> = ({ container, onClose }) =>
   if (!container) return null;
 
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [viewMode, setViewMode] = useState<'interactive' | 'iframe'>('interactive');
   const [copiedUrl, setCopiedUrl] = useState(false);
-  const [keyToast, setKeyToast] = useState<string | null>(null);
 
   const vncUrl = container.osInfo.vncUrl || `http://localhost:${container.osInfo.noVncPort || 6080}/`;
 
@@ -39,11 +28,6 @@ export const NoVncModal: React.FC<NoVncModalProps> = ({ container, onClose }) =>
     await copyText(vncUrl);
     setCopiedUrl(true);
     setTimeout(() => setCopiedUrl(false), 2000);
-  };
-
-  const sendVirtualKey = (keyName: string) => {
-    setKeyToast(`Клавиша ${keyName} отправлена в контейнер`);
-    setTimeout(() => setKeyToast(null), 2000);
   };
 
   return (
@@ -73,53 +57,8 @@ export const NoVncModal: React.FC<NoVncModalProps> = ({ container, onClose }) =>
             </div>
           </div>
 
-          {/* Mode switch & Virtual Keys */}
+          {/* noVNC actions */}
           <div className="flex items-center space-x-2">
-            {/* Switch Mode: Interactive vs Live Iframe */}
-            <div className="bg-slate-900 p-0.5 rounded-lg border border-slate-800 flex text-xs">
-              <button
-                onClick={() => setViewMode('interactive')}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
-                  viewMode === 'interactive' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Интерактивный стол
-              </button>
-              <button
-                onClick={() => setViewMode('iframe')}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
-                  viewMode === 'iframe' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Прямой noVNC поток
-              </button>
-            </div>
-
-            {/* Virtual hotkeys */}
-            <div className="hidden md:flex items-center space-x-1 bg-slate-900 px-1.5 py-1 rounded-lg border border-slate-800 text-[11px]">
-              <button
-                onClick={() => sendVirtualKey('Ctrl+Alt+Del')}
-                className="px-2 py-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
-                title="Отправить Ctrl+Alt+Del"
-              >
-                Ctrl+Alt+Del
-              </button>
-              <button
-                onClick={() => sendVirtualKey('Alt+Tab')}
-                className="px-2 py-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
-                title="Отправить Alt+Tab"
-              >
-                Alt+Tab
-              </button>
-              <button
-                onClick={() => sendVirtualKey('Win Key')}
-                className="px-2 py-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
-                title="Клавиша Windows"
-              >
-                Win
-              </button>
-            </div>
-
             {/* Copy Link */}
             <button
               onClick={handleCopyUrl}
@@ -162,28 +101,12 @@ export const NoVncModal: React.FC<NoVncModalProps> = ({ container, onClose }) =>
 
         {/* Remote Desktop Stage */}
         <div className="relative flex-1 bg-black flex items-center justify-center overflow-hidden">
-          {viewMode === 'interactive' ? (
-            <InteractiveDesktop container={container} />
-          ) : (
-            <div className="w-full h-full relative">
-              <iframe
-                src={vncUrl}
-                title={container.osInfo.displayName}
-                className="w-full h-full border-0 bg-slate-950"
-                allow="clipboard-read; clipboard-write; fullscreen"
-              />
-              <div className="absolute top-2 right-2 z-10 px-2.5 py-1 rounded-lg bg-slate-900/80 border border-slate-700/80 text-[11px] text-slate-300 backdrop-blur-sm pointer-events-none">
-                noVNC WebSocket: {vncUrl}
-              </div>
-            </div>
-          )}
-
-          {/* Virtual key feedback toast */}
-          {keyToast && (
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full bg-blue-600/90 text-white text-xs font-semibold shadow-lg backdrop-blur-sm z-50 animate-bounce">
-              {keyToast}
-            </div>
-          )}
+          <iframe
+            src={vncUrl}
+            title={container.osInfo.displayName}
+            className="w-full h-full border-0 bg-slate-950"
+            allow="clipboard-read; clipboard-write; fullscreen"
+          />
         </div>
       </div>
     </div>

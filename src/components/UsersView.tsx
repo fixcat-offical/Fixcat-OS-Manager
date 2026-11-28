@@ -434,8 +434,8 @@ const CreateUserModal: React.FC<{
       setError('Логин: 3-32 символа, только буквы, цифры, точка, дефис, подчёркивание');
       return;
     }
-    if (password.length < 4) {
-      setError('Пароль не короче 4 символов');
+    if (password.length < 8) {
+      setError('Пароль не короче 8 символов');
       return;
     }
     setLoading(true);
@@ -493,7 +493,7 @@ const CreateUserModal: React.FC<{
                 type={showPw ? 'text' : 'password'}
                 value={password}
                 onChange={(e) => { setPassword(e.target.value); setError(''); }}
-                placeholder="Минимум 4 символа"
+                placeholder="Минимум 8 символов"
                 className="w-full px-3.5 py-2.5 bg-slate-800 border border-slate-700/50 rounded-xl text-sm text-slate-100 placeholder-slate-600 focus:outline-none focus:border-emerald-500/40 pr-10"
               />
               <button
@@ -559,8 +559,8 @@ const ChangePasswordModal: React.FC<{
   const [showPw, setShowPw] = useState(false);
 
   const handleSave = async () => {
-    if (newPw.length < 4) {
-      setError('Пароль не короче 4 символов');
+    if (newPw.length < 8) {
+      setError('Пароль не короче 8 символов');
       return;
     }
     setLoading(true);
@@ -609,7 +609,7 @@ const ChangePasswordModal: React.FC<{
               type={showPw ? 'text' : 'password'}
               value={newPw}
               onChange={(e) => { setNewPw(e.target.value); setError(''); }}
-              placeholder="Минимум 4 символа"
+              placeholder="Минимум 8 символов"
               className="w-full px-3.5 py-2.5 bg-slate-800 border border-slate-700/50 rounded-xl text-sm text-slate-100 placeholder-slate-600 focus:outline-none focus:border-blue-500/40 pr-10"
               autoFocus
             />

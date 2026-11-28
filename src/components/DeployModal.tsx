@@ -40,17 +40,27 @@ interface DeployModalProps {
   api?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   defaultNode?: string;
   authToken?: string | null;
+  initialTemplate?: string;
+  defaultTemplate?: string;
+  defaultRamMb?: number;
+  defaultCpuCores?: number;
+  defaultResolution?: string;
+  defaultRestartPolicy?: string;
 }
 
-export const DeployModal: React.FC<DeployModalProps> = ({ onClose, onDeploy, nodes, defaultNode, authToken }) => {
-  const [selectedTemplate, setSelectedTemplate] = useState('ubuntu');
-  const [containerName, setContainerName] = useState(`ubuntu-desktop-${Math.floor(Math.random() * 89 + 10)}`);
+export const DeployModal: React.FC<DeployModalProps> = ({
+  onClose, onDeploy, nodes, defaultNode, authToken, initialTemplate, defaultTemplate,
+  defaultRamMb, defaultCpuCores, defaultResolution, defaultRestartPolicy,
+}) => {
+  const initialOs = initialTemplate || defaultTemplate || 'ubuntu';
+  const [selectedTemplate, setSelectedTemplate] = useState(initialOs);
+  const [containerName, setContainerName] = useState(`${initialOs}-desktop-${Math.floor(Math.random() * 89 + 10)}`);
   const [vncPort, setVncPort] = useState('6082');
   const [rdpPort, setRdpPort] = useState('');
-  const [ramMb, setRamMb] = useState('2048');
-  const [cpuCores, setCpuCores] = useState('2');
-  const [resolution, setResolution] = useState('1920x1080');
-  const [restartPolicy, setRestartPolicy] = useState('no');
+  const [ramMb, setRamMb] = useState(String(defaultRamMb || 2048));
+  const [cpuCores, setCpuCores] = useState(String(defaultCpuCores || 2));
+  const [resolution, setResolution] = useState(defaultResolution || '1920x1080');
+  const [restartPolicy, setRestartPolicy] = useState(defaultRestartPolicy || 'no');
   const [gpu, setGpu] = useState(false);
   const [targetNode, setTargetNode] = useState(defaultNode || 'local');
 
@@ -71,7 +81,11 @@ export const DeployModal: React.FC<DeployModalProps> = ({ onClose, onDeploy, nod
   const apiForNode = useCallback(
     async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const nodeId = targetNode && targetNode !== 'local' ? targetNode : 'local';
-      if (nodeId === 'local') return fetch(input, init);
+      if (nodeId === 'local') {
+        const headers = new Headers(init?.headers);
+        if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
+        return fetch(input, { ...init, headers });
+      }
       const path = typeof input === 'string' ? input : String(input);
       let body: any;
       if (init?.body) {
@@ -258,9 +272,10 @@ export const DeployModal: React.FC<DeployModalProps> = ({ onClose, onDeploy, nod
     setSelectedTemplate(tpl.id);
     setDeployError(null);
     setCopied(false);
+    if (tpl.id === 'alpine') setRdpPort('');
     if (tpl.id !== 'custom') {
       setContainerName(`${tpl.id}-desktop-${Math.floor(Math.random() * 89 + 10)}`);
-      setRamMb(tpl.defaultRam);
+      setRamMb(String(defaultRamMb || tpl.defaultRam));
     } else {
       setContainerName(`custom-os-${Math.floor(Math.random() * 89 + 10)}`);
     }
@@ -284,7 +299,7 @@ export const DeployModal: React.FC<DeployModalProps> = ({ onClose, onDeploy, nod
   const resolvedRdpPort = rdpPort ? parseInt(rdpPort, 10) : parseInt(vncPort, 10) + 200;
   const dockerCmd = isWindowsTemplate
     ? `docker run -d --restart=${restartPolicy} --name ${containerName || 'windows'} -p ${vncPort}:8006 -p ${parseInt(vncPort, 10) + 100}:5900 -p ${resolvedRdpPort}:3389/tcp -e VERSION=${WINDOWS_VERSIONS[selectedTemplate]} -e RAM_SIZE=${Math.max(1, Math.ceil((parseInt(ramMb, 10) || 2048) / 1024))}G -e CPU_CORES=${cpuCores}${gpu ? ' -e GPU=Y --gpus all' : ''} --device=/dev/kvm --device=/dev/net/tun --cap-add NET_ADMIN --stop-timeout 120 -v "\${PWD:-.}/windows:/storage" docker.io/dockurr/windows:6.04`
-    : `docker run -d --restart=${restartPolicy} --name ${containerName || 'os-desktop'} -p ${vncPort}:${resolvedWebPort} -p ${parseInt(vncPort, 10) + 100}:${resolvedVncPort}${isLinuxRdpTemplate && rdpPort ? ` -p ${parseInt(rdpPort, 10)}:3389/tcp` : ''} -e RESOLUTION=${resolution} --memory=${ramMb}m --cpus=${cpuCores} ${resolvedImage}`;
+    : `docker run -d --restart=${restartPolicy} --name ${containerName || 'os-desktop'} -p ${vncPort}:${resolvedWebPort} -p ${parseInt(vncPort, 10) + 100}:${resolvedVncPort}${isLinuxRdpTemplate && !isAlpineTemplate ? ` -p ${resolvedRdpPort}:3389/tcp` : ''} -e RESOLUTION=${resolution} --memory=${ramMb}m --cpus=${cpuCores} ${resolvedImage}`;
 
   const handleCopyCmd = async () => {
     const ok = await copyText(dockerCmd);
@@ -493,6 +508,8 @@ export const DeployModal: React.FC<DeployModalProps> = ({ onClose, onDeploy, nod
                 <div className="relative">
                   <input
                     type="number"
+                    min={1}
+                    max={65335}
                     value={vncPort}
                     disabled={isDeploying}
                     onChange={(e) => setVncPort(e.target.value)}

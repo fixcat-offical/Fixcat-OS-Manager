@@ -20,6 +20,13 @@ import {
 import { ContainerItem, SystemInfo, MetricHistoryPoint } from '../types';
 import { getOSIcon } from './icons/OSIcons';
 
+const formatBytes = (bytes: number) => {
+  if (!bytes) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+};
+
 interface ResourceMonitorViewProps {
   containers: ContainerItem[];
   systemInfo: SystemInfo | null;
@@ -36,16 +43,17 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
   const usedHostRamMb = systemInfo ? Math.round(systemInfo.memory.used / (1024 * 1024)) : 0;
 
   const gpus = systemInfo?.gpus || [];
+  const gpuMonitoringDisabled = systemInfo?.config?.enableGpuTelemetry === false;
 
   // Chart data formatting
   const chartData = history.slice(-30).map((point) => {
-    const d: Record<string, string | number> = {
+    const d: Record<string, string | number | null> = {
       time: point.time,
       hostCpu: point.hostCpu,
       hostRam: point.hostRam,
     };
-    if (gpus.length > 0) d.gpu0 = point.gpuUsage?.[0] ?? 0;
-    if (gpus.length > 1) d.gpu1 = point.gpuUsage?.[1] ?? 0;
+    if (gpus.length > 0) d.gpu0 = point.gpuUsage?.[0] ?? null;
+    if (gpus.length > 1) d.gpu1 = point.gpuUsage?.[1] ?? null;
     return d;
   });
 
@@ -81,7 +89,7 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
             <Cpu className="w-4 h-4 text-blue-400" />
           </div>
           <div className="text-2xl font-bold font-mono text-white">
-            {history.length > 0 ? history[history.length - 1].hostCpu : 0}%
+            {history.length > 0 ? `${history[history.length - 1].hostCpu}%` : '—'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1 font-mono">
             {systemInfo?.cpus.model || 'CPU'} ({systemInfo?.cpus.count || 1} ядер)
@@ -97,7 +105,7 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
             <Activity className="w-4 h-4 text-cyan-400" />
           </div>
           <div className="text-2xl font-bold font-mono text-white">
-            {systemInfo ? systemInfo.memory.percent : 0}%
+            {systemInfo ? `${systemInfo.memory.percent}%` : '—'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1 font-mono">
             {usedHostRamMb} MB / {totalHostRamMb} MB
@@ -110,7 +118,7 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
             <Zap className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-2xl font-bold font-mono text-emerald-400">
-            {gpus.length > 0 ? `${gpus[0].usagePercent}%` : '—'}
+            {gpus.length > 0 && gpus[0].usagePercent !== null ? `${gpus[0].usagePercent}%` : '—'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1 font-mono truncate">
             {gpus.length > 0 ? gpus[0].name : 'Не обнаружена'}
@@ -123,7 +131,7 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
             <Zap className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-2xl font-bold font-mono text-emerald-400">
-            {gpus.length > 1 ? `${gpus[1].usagePercent}%` : '—'}
+            {gpus.length > 1 && gpus[1].usagePercent !== null ? `${gpus[1].usagePercent}%` : '—'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1 font-mono truncate">
             {gpus.length > 1 ? gpus[1].name : 'Не обнаружена'}
@@ -139,14 +147,16 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
             <span>Детализация графических ускорителей {gpus.length > 0 && `(Multi-GPU)`}</span>
           </h3>
           <span className="text-[11px] text-slate-400 font-mono">
-            {gpus.length > 0 ? (gpus[0].name.includes('NVIDIA') ? 'NVIDIA CUDA Stats' : 'Intel GPU Stats') : 'Нет данных'}
+            {gpus.length > 0
+              ? (gpus[0].name.includes('NVIDIA') ? 'NVIDIA telemetry' : 'Intel GPU device')
+              : gpuMonitoringDisabled ? 'Мониторинг отключён' : 'Нет данных'}
           </span>
         </div>
 
         <div className="overflow-x-auto">
           {gpus.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-500">
-              Видеокарта не обнаружена на этом хосте
+              {gpuMonitoringDisabled ? 'Мониторинг GPU отключён в настройках' : 'Видеокарта не обнаружена на этом хосте'}
             </div>
           ) : (
             <table className="w-full text-left text-xs text-slate-300">
@@ -154,8 +164,8 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
                 <tr>
                   <th className="py-3 px-4">Индекс &amp; Модель GPU</th>
                   <th className="py-3 px-4">Загрузка ГПУ</th>
-                  <th className="py-3 px-4">{gpus[0]?.name?.includes('Intel') ? 'Системная RAM' : 'Занято VRAM'}</th>
-                  <th className="py-3 px-4">{gpus[0]?.name?.includes('Intel') ? 'Всего RAM' : 'Всего VRAM'}</th>
+                  <th className="py-3 px-4">Использование видеопамяти</th>
+                  <th className="py-3 px-4">Объём видеопамяти</th>
                   <th className="py-3 px-4">Температура</th>
                   <th className="py-3 px-4 text-right">{gpus[0]?.name?.includes('Intel') ? 'Частота' : 'Энергопотребление'}</th>
                 </tr>
@@ -170,23 +180,23 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
                       <span>{gpu.name}</span>
                     </td>
                     <td className="py-3 px-4 font-mono font-bold text-emerald-400">
-                      {gpu.usagePercent}%
+                      {gpu.usagePercent === null ? '—' : `${gpu.usagePercent}%`}
                     </td>
                     <td className="py-3 px-4 font-mono text-slate-200">
                       {gpu.name.includes('Intel')
-                        ? `${Math.round((systemInfo?.memory?.used || 0) / (1024 * 1024))} MB`
-                        : `${Math.round(gpu.vramUsedMb)} MB (${gpu.vramPercent}%)`}
+                        ? 'Shared RAM: расход не измеряется'
+                        : gpu.vramUsedMb === null || gpu.vramPercent === null ? '—' : `${Math.round(gpu.vramUsedMb)} MB (${gpu.vramPercent}%)`}
                     </td>
                     <td className="py-3 px-4 font-mono text-slate-400">
                       {gpu.name.includes('Intel')
-                        ? `${Math.round((systemInfo?.memory?.total || 0) / (1024 * 1024))} MB`
-                        : `${Math.round(gpu.vramTotalMb)} MB`}
+                        ? 'Использует RAM хоста'
+                        : gpu.vramTotalMb === null ? '—' : `${Math.round(gpu.vramTotalMb)} MB`}
                     </td>
                     <td className="py-3 px-4 font-mono text-amber-300">
-                      {gpu.temperatureC > 0 ? `${gpu.temperatureC} °C` : '—'}
+                      {gpu.temperatureC !== null && gpu.temperatureC > 0 ? `${gpu.temperatureC} °C` : '—'}
                     </td>
                     <td className="py-3 px-4 text-right font-mono text-cyan-300">
-                      {gpu.name.includes('Intel') ? 'Встроенная' : `${gpu.powerWatts} W`}
+                      {gpu.name.includes('Intel') ? 'Встроенная' : gpu.powerWatts === null ? '—' : `${gpu.powerWatts} W`}
                     </td>
                   </tr>
                 ))}
@@ -203,7 +213,7 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
             <Layers className="w-4 h-4 text-blue-400" />
             <span>Детализация по контейнерам</span>
           </h3>
-          <span className="text-[11px] text-slate-400 font-mono">2 сек опрос</span>
+          <span className="text-[11px] text-slate-400 font-mono">Обновление ≈5 сек</span>
         </div>
 
         <div className="overflow-x-auto">
@@ -215,6 +225,7 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
                 <th className="py-3 px-4">CPU %</th>
                 <th className="py-3 px-4">RAM (MB)</th>
                 <th className="py-3 px-4">Сетевой трафик</th>
+                <th className="py-3 px-4">Диск: чтение / запись (накопительно)</th>
                 <th className="py-3 px-4 text-right">PIDs</th>
               </tr>
             </thead>
@@ -226,6 +237,8 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
                 const cpu = container.stats?.cpuPercent || 0;
                 const rxMb = ((container.stats?.networkRx || 0) / (1024 * 1024)).toFixed(1);
                 const txMb = ((container.stats?.networkTx || 0) / (1024 * 1024)).toFixed(1);
+                const diskRead = container.stats?.blockIoAvailable ? formatBytes(container.stats.blockRead || 0) : '—';
+                const diskWrite = container.stats?.blockIoAvailable ? formatBytes(container.stats.blockWrite || 0) : '—';
 
                 return (
                   <tr key={container.Id} className="hover:bg-slate-800/30 transition-colors">
@@ -266,6 +279,9 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
                     <td className="py-3 px-4 font-mono text-slate-300 text-[11px]">
                       ↓ {rxMb} MB / ↑ {txMb} MB
                     </td>
+                    <td className="py-3 px-4 font-mono text-slate-300 text-[11px] whitespace-nowrap">
+                      R {diskRead} / W {diskWrite}
+                    </td>
 
                     <td className="py-3 px-4 text-right font-mono text-slate-300">
                       {container.stats?.pids || 0}
@@ -276,7 +292,7 @@ export const ResourceMonitorView: React.FC<ResourceMonitorViewProps> = ({
 
               {containers.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="p-6 text-center text-slate-400">
+                  <td colSpan={7} className="p-6 text-center text-slate-400">
                     Активные контейнеры не обнаружены.
                   </td>
                 </tr>

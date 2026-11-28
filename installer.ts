@@ -104,6 +104,7 @@ let installerState: InstallerState = {
 };
 
 const moduleStates: Record<string, { status: string; message?: string }> = {};
+let currentCommand: ReturnType<typeof spawn> | null = null;
 
 // ---------------------------------------------------------------------------
 // Logging helpers
@@ -161,7 +162,8 @@ function runBash(command: string, opts: { echo?: boolean; dryRun?: boolean } = {
 
   return new Promise((resolve) => {
     let output = '';
-    const child = spawn('/bin/bash', ['-c', command]);
+    const child = spawn('/bin/bash', ['-c', command], { detached: process.platform !== 'win32' });
+    currentCommand = child;
 
     const handleChunk = (chunk: Buffer, isErr: boolean) => {
       const text = chunk.toString('utf-8');
@@ -179,10 +181,14 @@ function runBash(command: string, opts: { echo?: boolean; dryRun?: boolean } = {
     child.stdout.on('data', (chunk: Buffer) => handleChunk(chunk, false));
     child.stderr.on('data', (chunk: Buffer) => handleChunk(chunk, true));
     child.on('error', (err) => {
+      if (currentCommand === child) currentCommand = null;
       logWarn(`Не удалось запустить команду: ${err.message}`);
       resolve({ code: 1, output });
     });
-    child.on('close', (code) => resolve({ code: code ?? -1, output }));
+    child.on('close', (code) => {
+      if (currentCommand === child) currentCommand = null;
+      resolve({ code: code ?? -1, output });
+    });
   });
 }
 
@@ -316,7 +322,7 @@ const MODULES: ModuleDef[] = [
     description: 'Классическая Windows XP в контейнере dockur — встроенный noVNC-просмотрщик; ISO скачивается при первом запуске.',
     icon: 'windows-xp',
     group: 'Операционные системы',
-    image: 'dockurr/windows:latest',
+    image: 'dockurr/windows:6.04',
     sizeLabel: '~0.6 GB образ + ISO при первом запуске',
     kind: 'image',
   },
@@ -327,7 +333,7 @@ const MODULES: ModuleDef[] = [
     description: 'Windows 7 Ultimate SP1 в контейнере dockur — встроенный noVNC; ISO скачивается при первом запуске.',
     icon: 'windows-7',
     group: 'Операционные системы',
-    image: 'dockurr/windows:latest',
+    image: 'dockurr/windows:6.04',
     sizeLabel: '~3.1 GB ISO при первом запуске',
     kind: 'image',
   },
@@ -338,7 +344,7 @@ const MODULES: ModuleDef[] = [
     description: 'Windows 8.1 Enterprise в контейнере dockur — встроенный noVNC; ISO скачивается при первом запуске.',
     icon: 'windows-8',
     group: 'Операционные системы',
-    image: 'dockurr/windows:latest',
+    image: 'dockurr/windows:6.04',
     sizeLabel: '~3.7 GB ISO при первом запуске',
     kind: 'image',
   },
@@ -349,7 +355,7 @@ const MODULES: ModuleDef[] = [
     description: 'Windows 10 Pro в контейнере dockur — встроенный noVNC; ISO скачивается при первом запуске.',
     icon: 'windows-10',
     group: 'Операционные системы',
-    image: 'dockurr/windows:latest',
+    image: 'dockurr/windows:6.04',
     sizeLabel: '~5.7 GB ISO при первом запуске',
     kind: 'image',
   },
@@ -360,7 +366,7 @@ const MODULES: ModuleDef[] = [
     description: 'Windows 11 Pro в контейнере dockur — встроенный noVNC; ISO скачивается при первом запуске.',
     icon: 'windows-11',
     group: 'Операционные системы',
-    image: 'dockurr/windows:latest',
+    image: 'dockurr/windows:6.04',
     sizeLabel: '~7.9 GB ISO при первом запуске',
     kind: 'image',
   },
@@ -830,7 +836,6 @@ async function stepSystemd(): Promise<void> {
 Description=Fixcat OS Manager - Web Panel for Virtual OS and Containers
 Documentation=https://github.com/fixcat-offical/Fixcat-OS-Manager
 After=network.target docker.service
-Requires=docker.service
 
 [Service]
 Type=simple
@@ -999,12 +1004,15 @@ export function getModuleImages(): string[] {
 // ---------------------------------------------------------------------------
 // Installer Routes (Express)
 // ---------------------------------------------------------------------------
-export function registerInstallerRoutes(app: express.Express, auth: { allowBootstrapOrAdmin: (req: any, res: any, next: () => void) => void }): void {
-  app.get('/api/installer/status', (req, res) => {
+export function registerInstallerRoutes(app: express.Express, auth: {
+  requireAuth: (req: any, res: any, next: () => void) => void;
+  requireAdmin: (req: any, res: any, next: () => void) => void;
+}): void {
+  app.get('/api/installer/status', auth.requireAdmin, (req, res) => {
     res.json(getPublicState());
   });
 
-  app.get('/api/installer/stream', (req, res) => {
+  app.get('/api/installer/stream', auth.requireAdmin, (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -1017,25 +1025,49 @@ export function registerInstallerRoutes(app: express.Express, auth: { allowBoots
     const unsub = broadcaster.subscribe((event) => {
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     });
+    const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 15000);
 
-    req.on('close', () => {
+    const cleanup = () => {
+      clearInterval(heartbeat);
       unsub();
-    });
+    };
+    res.on('close', cleanup);
+    req.on('aborted', cleanup);
   });
 
-  app.post('/api/installer/start', auth.allowBootstrapOrAdmin, async (req, res) => {
+  app.post('/api/installer/start', auth.requireAdmin, async (req, res) => {
     if (installerState.status === 'running') {
       return res.status(409).json({ error: 'Установка уже выполняется.' });
     }
 
     const body = req.body || {};
-    const requested = body.port !== undefined && body.port !== null && String(body.port).trim() !== ''
-      ? parseInt(body.port, 10)
-      : 3000;
+    const requested = body.port === undefined || body.port === null || body.port === ''
+      ? 3000
+      : Number(body.port);
+    if (!Number.isInteger(requested) || requested < 1024 || requested > 65535) {
+      return res.status(400).json({ error: 'Порт должен быть целым числом от 1024 до 65535.' });
+    }
+    const safeDirectory = (value: unknown): value is string =>
+      typeof value === 'string' &&
+      value.startsWith('/') &&
+      /^\/[A-Za-z0-9._/-]+$/.test(value) &&
+      !value.split('/').includes('..');
+    const installDir = body.installDir === undefined ? '/opt/fixcat-os-manager' : body.installDir;
+    const dataDir = body.dataDir === undefined ? path.join(String(installDir), 'data') : body.dataDir;
+    if (!safeDirectory(installDir) || !safeDirectory(dataDir)) {
+      return res.status(400).json({ error: 'Каталоги должны быть абсолютными путями без пробелов и спецсимволов.' });
+    }
+    if (typeof body.dryRun !== 'undefined' && typeof body.dryRun !== 'boolean') {
+      return res.status(400).json({ error: 'Параметр dryRun должен быть логическим значением.' });
+    }
+    if (body.preloadModules !== undefined && (
+      !Array.isArray(body.preloadModules) ||
+      body.preloadModules.some((id: unknown) => typeof id !== 'string' || !MODULES.some((m) => m.id === id))
+    )) {
+      return res.status(400).json({ error: 'Список предварительной загрузки содержит неизвестный модуль.' });
+    }
     // Автоподбор: если запрошенный порт занят — берём ближайший свободный.
-    const port = await getFreePort(Math.max(1024, requested || 3000));
-    const installDir = String(body.installDir || '/opt/fixcat-os-manager').trim();
-    const dataDir = String(body.dataDir || path.join(installDir, 'data')).trim();
+    const port = await getFreePort(requested);
     const dryRun = Boolean(body.dryRun);
 
     const cfg: InstallerConfig = {
@@ -1045,7 +1077,7 @@ export function registerInstallerRoutes(app: express.Express, auth: { allowBoots
       installDocker: body.installDocker !== false,
       installNode: body.installNode !== false,
       installNvidia: body.installNvidia !== false,
-      preloadModules: Array.isArray(body.preloadModules) ? body.preloadModules : ['os:ubuntu', 'os:debian', 'os:kali', 'os:alpine', 'os:windows-xp'],
+      preloadModules: body.preloadModules || ['os:ubuntu', 'os:debian', 'os:kali', 'os:alpine', 'os:windows-xp'],
       language: body.language === 'en' ? 'en' : 'ru',
       snapshotName: String(body.snapshotName || 'default'),
       dryRun,
@@ -1056,9 +1088,17 @@ export function registerInstallerRoutes(app: express.Express, auth: { allowBoots
     res.json({ success: true, status: 'running', config: cfg });
   });
 
-  app.post('/api/installer/stop', auth.allowBootstrapOrAdmin, (req, res) => {
+  app.post('/api/installer/stop', auth.requireAdmin, (req, res) => {
     if (installerState.status === 'running') {
       installerState.cancelRequested = true;
+      if (currentCommand?.pid) {
+        try {
+          if (process.platform !== 'win32') process.kill(-currentCommand.pid, 'SIGTERM');
+          else currentCommand.kill('SIGTERM');
+        } catch {
+          try { currentCommand.kill('SIGTERM'); } catch { /* already ended */ }
+        }
+      }
       logWarn('Запрошена остановка установки...');
       res.json({ success: true, message: 'Остановка установки запрошена.' });
     } else {
@@ -1066,12 +1106,12 @@ export function registerInstallerRoutes(app: express.Express, auth: { allowBoots
     }
   });
 
-  app.get('/api/modules', async (req, res) => {
+  app.get('/api/modules', auth.requireAuth, async (req, res) => {
     const modules = await buildModuleList();
     res.json({ modules });
   });
 
-  app.post('/api/modules/:id/install', auth.allowBootstrapOrAdmin, async (req, res) => {
+  app.post('/api/modules/:id/install', auth.requireAdmin, async (req, res) => {
     const def = MODULES.find((m) => m.id === req.params.id);
     if (!def) return res.status(404).json({ error: 'Модуль не найден' });
     if (moduleStates[def.id]?.status === 'installing') {
@@ -1081,7 +1121,7 @@ export function registerInstallerRoutes(app: express.Express, auth: { allowBoots
     res.json({ success: true, message: `Установка «${def.name}» запущена` });
   });
 
-  app.post('/api/modules/:id/uninstall', auth.allowBootstrapOrAdmin, async (req, res) => {
+  app.post('/api/modules/:id/uninstall', auth.requireAdmin, async (req, res) => {
     const def = MODULES.find((m) => m.id === req.params.id);
     if (!def) return res.status(404).json({ error: 'Модуль не найден' });
     if (moduleStates[def.id]?.status === 'installing') {
@@ -1415,7 +1455,7 @@ fi
 
 step "6/9 — Модули панели (образы ОС)"
 if [[ "$PRELOAD_OS" == "1" ]] && command -v docker >/dev/null 2>&1; then
-  IMAGES=( "accetto/ubuntu-vnc-xfce-g3:latest" "ghcr.io/linuxserver/webtop:debian-xfce" "kasmweb/kali-rolling-desktop:1.16.0" "ghcr.io/linuxserver/webtop:alpine-kde" "dockurr/windows:latest" )
+  IMAGES=( "accetto/ubuntu-vnc-xfce-g3:latest" "ghcr.io/linuxserver/webtop:debian-xfce" "kasmweb/kali-rolling-desktop:1.16.0" "ghcr.io/linuxserver/webtop:alpine-kde" "dockurr/windows:6.04" )
   for img in "\${IMAGES[@]}"; do
     if docker image inspect "$img" >/dev/null 2>&1; then
       ok "Образ уже загружен: $img"
@@ -1466,7 +1506,6 @@ if [[ -d /run/systemd/system ]]; then
 [Unit]
 Description=Fixcat OS Manager - Web Panel for Virtual OS and Containers
 After=network.target docker.service
-Requires=docker.service
 
 [Service]
 Type=simple

@@ -6,6 +6,7 @@ export interface OSInfo {
   icon: string;
   desktopEnv: string;
   noVncPort: number | null;
+  rdpPort?: number | null;
   vncPath: string;
   vncUrl: string | null;
   resolution: string;
@@ -21,6 +22,7 @@ export interface ContainerStats {
   networkTx: number; // in bytes
   blockRead: number;
   blockWrite: number;
+  blockIoAvailable?: boolean;
   pids: number;
 }
 
@@ -52,12 +54,12 @@ export interface ContainerItem {
 export interface GpuInfo {
   id: number;
   name: string;
-  usagePercent: number;
-  vramUsedMb: number;
-  vramTotalMb: number;
-  vramPercent: number;
-  temperatureC: number;
-  powerWatts: number;
+  usagePercent: number | null;
+  vramUsedMb: number | null;
+  vramTotalMb: number | null;
+  vramPercent: number | null;
+  temperatureC: number | null;
+  powerWatts: number | null;
   driverVersion?: string;
 }
 
@@ -80,7 +82,7 @@ export interface SystemInfo {
     percent: number;
   };
   disk?: { total: number; used: number; free: number; percent: number };
-  network?: { rx: number; tx: number };
+  network?: { rx: number; tx: number } | null;
   gpus?: GpuInfo[];
   loadAvg: number[];
   docker: {
@@ -90,13 +92,20 @@ export interface SystemInfo {
     mode: 'connected' | 'emulated';
   };
   config: {
-    hostIp: string;
-    dockerSocketPath: string;
-    dockerTcpHost: string;
+    hostIp?: string;
+    dockerSocketPath?: string | null;
+    dockerTcpHost?: string | null;
+    panelTitle?: string;
+    enableGpuTelemetry?: boolean;
+    networkPollingEnabled?: boolean;
+    defaultOsTemplate?: string;
+    defaultRamMb?: number;
+    defaultCpuCores?: number;
+    defaultResolution?: string;
+    defaultRestartPolicy?: string;
     refreshInterval: number;
     autoDetectNoVnc: boolean;
   };
-  apiKey?: string | null;
   nodes?: NodeItem[];
 }
 
@@ -105,7 +114,7 @@ export interface MetricHistoryPoint {
   time: string;
   hostCpu: number;
   hostRam: number;
-  gpuUsage?: number[];
+  gpuUsage?: (number | null)[];
   containers: Record<string, { cpu: number; ramMb: number }>;
 }
 
@@ -140,6 +149,7 @@ export interface NodeItem {
   name: string;
   ip: string;
   port: number;
+  protocol?: 'http' | 'https';
   apiKey: string;
   createdAt: string;
   status?: NodeStatus;

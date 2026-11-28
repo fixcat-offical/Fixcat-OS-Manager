@@ -19,6 +19,8 @@ import {
   Check,
   Tag,
   Lock,
+  KeyRound,
+  X,
 } from 'lucide-react';
 import { ContainerItem } from '../types';
 import { copyText } from '../lib/clipboard';
@@ -35,6 +37,8 @@ interface ContainersViewProps {
   isRefreshing: boolean;
   api?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   remoteIp?: string | null;
+  isAdmin?: boolean;
+  showToast?: (message: string, type: 'success' | 'error' | 'info') => void;
 }
 
 type SortMode = 'name' | 'status' | 'port' | 'cpu';
@@ -53,6 +57,8 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
   isRefreshing,
   api,
   remoteIp,
+  isAdmin = false,
+  showToast,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'paused' | 'exited'>('all');
@@ -62,6 +68,30 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
   const [sortAsc, setSortAsc] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [renamingContainer, setRenamingContainer] = useState<ContainerItem | null>(null);
+  const [rdpCredential, setRdpCredential] = useState<{ name: string; host: string; port: number; username: string; password: string } | null>(null);
+  const [rdpError, setRdpError] = useState<string | null>(null);
+  const [rdpLoadingId, setRdpLoadingId] = useState<string | null>(null);
+
+  const showRdpCredentials = async (container: ContainerItem) => {
+    setRdpLoadingId(container.Id);
+    setRdpError(null);
+    try {
+      const res = await (api || fetch)(`/api/containers/${container.Id}/rdp-credentials`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Не удалось получить RDP-данные.');
+      setRdpCredential({
+        name: container.Names?.[0]?.replace(/^\//, '') || container.Id.slice(0, 12),
+        host: remoteIp || window.location.hostname,
+        port: data.port || container.osInfo.rdpPort || 3389,
+        username: data.username,
+        password: data.password,
+      });
+    } catch (error: any) {
+      setRdpError(error?.message || 'Ошибка запроса RDP-данных.');
+    } finally {
+      setRdpLoadingId(null);
+    }
+  };
 
   // Filtered containers
   const filteredContainers = containers
@@ -113,26 +143,35 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
   };
 
   const handleBatchAction = async (action: string) => {
-    if (selectedIds.length === 0) return;
+    if (!isAdmin || selectedIds.length === 0) return;
+    if (action === 'remove' && !window.confirm(`Удалить ${selectedIds.length} выбранных контейнеров? Это действие необратимо.`)) return;
     try {
-      await (api || fetch)('/api/containers/batch', {
+      const res = await (api || fetch)('/api/containers/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: selectedIds, action }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Не удалось выполнить массовое действие.');
       setSelectedIds([]);
       onRefresh();
+      showToast?.(data.message || 'Массовое действие завершено.', data.success ? 'success' : 'error');
     } catch {
-      onRefresh();
+      showToast?.('Не удалось выполнить массовое действие.', 'error');
     }
   };
 
   const handlePrune = async () => {
+    if (!isAdmin) return;
+    if (!window.confirm('Удалить все остановленные контейнеры? Это действие необратимо.')) return;
     try {
-      await (api || fetch)('/api/containers/prune', { method: 'POST' });
+      const res = await (api || fetch)('/api/containers/prune', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Не удалось очистить контейнеры.');
       onRefresh();
+      showToast?.(data.message || 'Очистка завершена.', data.success ? 'success' : 'error');
     } catch {
-      onRefresh();
+      showToast?.('Не удалось очистить остановленные контейнеры.', 'error');
     }
   };
 
@@ -150,7 +189,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
             <span>Контейнеры операционных систем</span>
           </h2>
           <p className="text-xs text-slate-400">
-            Запуск, возобновление, логи, инспекция и удаление
+            {isAdmin ? 'Запуск, возобновление, логи, инспекция и удаление' : 'Просмотр состояния и открытие рабочих столов'}
           </p>
         </div>
 
@@ -163,22 +202,22 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
             <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-blue-400' : ''}`} />
           </button>
 
-          <button
+          {isAdmin && <button
             onClick={handlePrune}
             title="Очистить все остановленные контейнеры"
             className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-colors cursor-pointer flex items-center gap-1.5"
           >
             <Trash2 className="w-3.5 h-3.5 text-rose-400" />
             <span className="hidden sm:inline">Очистить неактивные</span>
-          </button>
+          </button>}
 
-          <button
+          {isAdmin && <button
             onClick={onOpenDeploy}
             className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm shadow-blue-600/20 transition-all cursor-pointer"
           >
             <PlusCircle className="w-4 h-4" />
             <span>Развернуть ОС</span>
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -265,7 +304,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
       </div>
 
       {/* Batch Actions Toolbar when items selected */}
-      {selectedIds.length > 0 && (
+      {isAdmin && selectedIds.length > 0 && (
         <div className="p-3.5 rounded-xl bg-blue-950/60 border border-blue-800/60 flex flex-wrap items-center justify-between gap-3 animate-fade-in">
           <div className="flex items-center space-x-2 text-xs text-blue-200">
             <span className="font-bold">{selectedIds.length}</span> выбрано
@@ -314,7 +353,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
       {/* Mobile Card List View for smartphones */}
       <div className="block md:hidden space-y-3">
         {filteredContainers.map((container) => {
-          const isSelected = selectedIds.includes(container.Id);
+          const isSelected = isAdmin && selectedIds.includes(container.Id);
           const isRunning = container.State === 'running';
           const isPaused = container.State === 'paused';
           const ramMb = Math.round((container.stats?.memoryUsage || 0) / (1024 * 1024));
@@ -329,16 +368,15 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center space-x-3 min-w-0">
-                  <button
-                    onClick={() => handleToggleSelect(container.Id)}
-                    className="text-slate-400 hover:text-white shrink-0 cursor-pointer p-1"
-                  >
-                    {isSelected ? (
-                      <CheckSquare className="w-5 h-5 text-blue-500" />
-                    ) : (
-                      <SquareEmpty className="w-5 h-5" />
-                    )}
-                  </button>
+                  {isAdmin && (
+                    <button
+                      onClick={() => handleToggleSelect(container.Id)}
+                      className="text-slate-400 hover:text-white shrink-0 cursor-pointer p-1"
+                      aria-label={`Выбрать ${container.Names?.[0] || container.Id}`}
+                    >
+                      {isSelected ? <CheckSquare className="w-5 h-5 text-blue-500" /> : <SquareEmpty className="w-5 h-5" />}
+                    </button>
+                  )}
 
                   <div className="w-10 h-10 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-center shrink-0">
                     {getOSIcon(container.osInfo?.type || 'linux', 'w-6 h-6')}
@@ -389,7 +427,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
               </div>
 
               <div className="mt-3 flex items-center justify-between gap-1">
-                <div className="flex items-center space-x-1">
+                {isAdmin && <div className="flex items-center space-x-1">
                   {isRunning ? (
                     <>
                       <button
@@ -433,7 +471,17 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
                   >
                     <FileCode className="w-4 h-4" />
                   </button>
-                </div>
+                  {container.osInfo?.rdpPort && (
+                    <button
+                      onClick={() => showRdpCredentials(container)}
+                      title="Показать защищённые RDP-учётные данные"
+                      className="p-2 rounded-lg bg-amber-500/10 text-amber-300 border border-amber-500/20 cursor-pointer disabled:opacity-50"
+                      disabled={rdpLoadingId === container.Id}
+                    >
+                      <KeyRound className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>}
 
                 {container.osInfo?.noVncPort && (
                   <button
@@ -463,6 +511,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
             <thead className="bg-slate-950/80 text-[11px] uppercase tracking-wider text-slate-400 font-semibold border-b border-slate-800 select-none">
               <tr>
                 <th className="p-4 w-10 text-center">
+                  {isAdmin && (
                   <button
                     onClick={handleSelectAll}
                     className="text-slate-400 hover:text-white cursor-pointer"
@@ -473,19 +522,20 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
                       <SquareEmpty className="w-4 h-4" />
                     )}
                   </button>
+                  )}
                 </th>
                 <th className="py-4 px-3">Операционная система</th>
                 <th className="py-4 px-3">Статус</th>
                 <th className="py-4 px-3">Образ и noVNC порт</th>
                 <th className="py-4 px-3">CPU</th>
                 <th className="py-4 px-3">Память RAM</th>
-                <th className="py-4 px-3 text-right">Управление</th>
+                <th className="py-4 px-3 text-right">{isAdmin ? 'Управление' : 'Подключение'}</th>
               </tr>
             </thead>
 
             <tbody className="divide-y divide-slate-800/60">
               {filteredContainers.map((container) => {
-                const isSelected = selectedIds.includes(container.Id);
+                const isSelected = isAdmin && selectedIds.includes(container.Id);
                 const isRunning = container.State === 'running';
                 const isPaused = container.State === 'paused';
                 const ramMb = Math.round((container.stats?.memoryUsage || 0) / (1024 * 1024));
@@ -500,6 +550,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
                   >
                     {/* Checkbox */}
                     <td className="p-4 text-center">
+                      {isAdmin && (
                       <button
                         onClick={() => handleToggleSelect(container.Id)}
                         className="text-slate-400 hover:text-white cursor-pointer"
@@ -510,6 +561,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
                           <SquareEmpty className="w-4 h-4" />
                         )}
                       </button>
+                      )}
                     </td>
 
                     {/* OS Icon & Info */}
@@ -597,6 +649,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
                     {/* Action Controls */}
                     <td className="py-3 px-3 text-right">
                       <div className="flex items-center justify-end space-x-1">
+                        {isAdmin && <>
                         {isRunning ? (
                           <>
                             <button
@@ -655,6 +708,16 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
                         >
                           <FileCode className="w-3.5 h-3.5" />
                         </button>
+                        {container.osInfo?.rdpPort && (
+                          <button
+                            onClick={() => showRdpCredentials(container)}
+                            title="Показать RDP-учётные данные"
+                            disabled={rdpLoadingId === container.Id}
+                            className="p-1.5 rounded-lg bg-amber-500/10 text-amber-300 border border-amber-500/20 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                          </button>
+                        )}
 
                         <button
                           onClick={() => setRenamingContainer(container)}
@@ -671,6 +734,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
                         >
                           <Terminal className="w-3.5 h-3.5" />
                         </button>
+                        </>}
 
                         {container.osInfo?.noVncPort && (
                           <>
@@ -699,13 +763,13 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
                           </>
                         )}
 
-                        <button
+                        {isAdmin && <button
                           onClick={() => onContainerAction(container.Id, 'remove')}
                           title="Удалить контейнер"
                           className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-400 transition-colors cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        </button>}
                       </div>
                     </td>
                   </tr>
@@ -731,6 +795,33 @@ export const ContainersView: React.FC<ContainersViewProps> = ({
           onClose={() => setInspectingContainer(null)}
           api={api}
         />
+      )}
+
+      {rdpError && (
+        <div role="alert" className="fixed bottom-5 left-5 z-[60] max-w-sm p-3 rounded-xl bg-rose-950/95 border border-rose-500/40 text-rose-200 text-xs shadow-xl">
+          {rdpError}
+          <button onClick={() => setRdpError(null)} className="ml-3 underline">Закрыть</button>
+        </div>
+      )}
+
+      {rdpCredential && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm" onClick={() => setRdpCredential(null)}>
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2"><KeyRound className="w-4 h-4 text-amber-300" /> RDP: {rdpCredential.name}</h3>
+              <button onClick={() => setRdpCredential(null)} aria-label="Закрыть" className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div><div className="text-slate-400 mb-1">Адрес</div><code className="text-slate-100 font-mono">{rdpCredential.host}:{rdpCredential.port}</code></div>
+              <div><div className="text-slate-400 mb-1">Пользователь</div><code className="text-slate-100 font-mono">{rdpCredential.username}</code></div>
+              <div><div className="text-slate-400 mb-1">Случайный пароль</div><code className="block break-all text-amber-200 font-mono select-all">{rdpCredential.password}</code></div>
+              <button onClick={() => copyText(rdpCredential.password)} className="w-full px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold">
+                Скопировать пароль
+              </button>
+              <p className="text-[10px] text-slate-500">Данные доступны только администраторам и хранятся в закрытом файле панели.</p>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Rename Modal */}

@@ -36,6 +36,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ authToken, showToast }) =>
   const [name, setName] = useState('');
   const [ip, setIp] = useState('');
   const [port, setPort] = useState('3000');
+  const [protocol, setProtocol] = useState<'http' | 'https'>('https');
   const [apiKey, setApiKey] = useState('');
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState('');
@@ -75,7 +76,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ authToken, showToast }) =>
       const res = await fetch('/api/nodes', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ name: name.trim() || undefined, ip: ip.trim(), port: Number(port) || 3000, apiKey: apiKey.trim() }),
+        body: JSON.stringify({ name: name.trim() || undefined, ip: ip.trim(), port: Number(port) || 3000, protocol, apiKey: apiKey.trim() }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -85,6 +86,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ authToken, showToast }) =>
         setName('');
         setIp('');
         setPort('3000');
+        setProtocol('https');
         setApiKey('');
         showToast?.(`Узел «${data.node?.name}» добавлен.`, 'success');
         fetchNodes();
@@ -96,7 +98,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ authToken, showToast }) =>
   };
 
   const handleRemove = async (node: NodeItem) => {
-    if (!window.confirm(`Удалить узел «${node.name}» (${node.ip}:${node.port})?`)) return;
+    if (!window.confirm(`Удалить узел «${node.name}» (${node.protocol || 'http'}://${node.ip}:${node.port})?`)) return;
     try {
       const res = await fetch(`/api/nodes/${node.id}`, { method: 'DELETE', headers });
       const data = await res.json();
@@ -129,7 +131,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ authToken, showToast }) =>
 
   const handleCopyApi = (node: NodeItem) => {
     // Real key is never sent to the UI; construct add-string from public fields.
-    copyText(`${node.name} | ${node.ip}:${node.port}`);
+    copyText(`${node.name} | ${node.protocol || 'http'}://${node.ip}:${node.port}`);
     setCopiedId(node.id);
     setTimeout(() => setCopiedId(null), 2000);
   };
@@ -205,7 +207,7 @@ export const NodesView: React.FC<NodesViewProps> = ({ authToken, showToast }) =>
                           {online ? 'Онлайн' : 'Недоступен'}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-500 font-mono">{node.ip}:{node.port}</p>
+                      <p className="text-[11px] text-slate-500 font-mono">{node.protocol || 'http'}://{node.ip}:{node.port}</p>
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 text-xs">
@@ -280,6 +282,14 @@ export const NodesView: React.FC<NodesViewProps> = ({ authToken, showToast }) =>
                   className="w-full px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 focus:border-indigo-500 focus:outline-none font-mono" />
               </div>
               <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-slate-300 font-medium block mb-1.5">Протокол</label>
+                  <select value={protocol} onChange={(e) => setProtocol(e.target.value as 'http' | 'https')}
+                    className="w-full px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 focus:border-indigo-500 focus:outline-none font-mono">
+                    <option value="https">HTTPS (рекомендуется)</option>
+                    <option value="http">HTTP (только VPN/доверенная LAN)</option>
+                  </select>
+                </div>
                 <div>
                   <label className="text-slate-300 font-medium block mb-1.5">Порт</label>
                   <input value={port} onChange={(e) => setPort(e.target.value)} placeholder="3000"

@@ -170,17 +170,27 @@ export const HardwareView: React.FC<HardwareViewProps> = ({ authToken, showToast
   const applyPerCoreFreq = async () => {
     const entries = (Object.entries(freqPerCore) as [string, number][]).filter(([_, mhz]) => mhz > 0);
     if (entries.length === 0) return showToast('Укажите частоту хотя бы для одного ядра', 'error');
-    for (const [coreStr, mhz] of entries) {
-      const core = Number(coreStr);
-      try {
-        const { ok, data } = await hwApi('/api/hardware/cpu/frequency', 'POST', { mhz, cores: [core] });
-        if (!ok) showToast(`Ядро ${core}: ${data.error}`, 'error');
-        else showToast(`Ядро ${core}: ${mhz} МГц`, 'success');
-      } catch (err: any) {
-        showToast(`Ядро ${core}: ${err?.message}`, 'error');
-      }
+    const groups = new Map<number, number[]>();
+    for (const [coreIndex, mhz] of entries) {
+      const cores = groups.get(mhz) || [];
+      cores.push(Number(coreIndex));
+      groups.set(mhz, cores);
     }
-    fetchCpu();
+    const results = await Promise.all([...groups.entries()].map(async ([mhz, cores]) => {
+      try {
+        const { ok, data } = await hwApi('/api/hardware/cpu/frequency', 'POST', { mhz, cores });
+        return { ok, cores, error: data.error || data.partialError };
+      } catch (err: any) {
+        return { ok: false, cores, error: err?.message || 'Ошибка запроса' };
+      }
+    }));
+    const failures = results.filter((result) => !result.ok);
+    if (failures.length) {
+      showToast(failures.map((result) => `CPU ${result.cores.join(',')}: ${result.error}`).join('; '), 'error');
+    } else {
+      showToast(`Частоты применены к ${entries.length} ядрам`, 'success');
+    }
+    await fetchCpu();
   };
 
   const applyLimits = async () => {
@@ -427,7 +437,7 @@ export const HardwareView: React.FC<HardwareViewProps> = ({ authToken, showToast
                 <div>
                   <label className="text-slate-400 mb-1 block">Частота (МГц):</label>
                   <input type="number" value={allCoreFreq} onChange={(e) => setAllCoreFreq(e.target.value)}
-                    placeholder={`текущая → ${(cpuInfo.cpus[0]?.curMhz || 2000)}`}
+                    placeholder={cpuInfo.cpus[0]?.curMhz ? `текущая: ${cpuInfo.cpus[0].curMhz} МГц` : 'Частота в МГц'}
                     className="w-36 px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-slate-200 focus:border-blue-500 focus:outline-none font-mono" />
                 </div>
                 <button onClick={applyAllCoreFreq}
@@ -447,13 +457,17 @@ export const HardwareView: React.FC<HardwareViewProps> = ({ authToken, showToast
                 <div>
                   <label className="text-slate-400 mb-1 block">Мин. частота (МГц):</label>
                   <input type="number" value={minMhz} onChange={(e) => setMinMhz(e.target.value)}
-                    placeholder={`fromJson → ${cpuInfo.cpus[0]?.minMhz || ''}`}
+                    placeholder={cpuInfo.cpus[0]?.minMhz ? `мин.: ${cpuInfo.cpus[0].minMhz} МГц` : 'Мин. частота'}
                     className="w-32 px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-slate-200 focus:border-blue-500 focus:outline-none font-mono" />
                 </div>
                 <div>
                   <label className="text-slate-400 mb-1 block">Макс. частота (МГц):</label>
                   <input type="number" value={maxMhz} onChange={(e) => setMaxMhz(e.target.value)}
-                    placeholder={`fromJson → ${cpuInfo.cpus[0]?.cpuMaxMhz || cpuInfo.cpus[0]?.maxMhz || ''}`}
+                    placeholder={
+                      cpuInfo.cpus[0]?.cpuMaxMhz || cpuInfo.cpus[0]?.maxMhz
+                        ? `макс.: ${cpuInfo.cpus[0]?.cpuMaxMhz || cpuInfo.cpus[0]?.maxMhz} МГц`
+                        : 'Макс. частота'
+                    }
                     className="w-32 px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-slate-200 focus:border-blue-500 focus:outline-none font-mono" />
                 </div>
                 <button onClick={applyLimits}
@@ -630,11 +644,13 @@ export const HardwareView: React.FC<HardwareViewProps> = ({ authToken, showToast
                               title="Отключить swapoff">
                               <PowerOff className="w-3.5 h-3.5" />
                             </button>
-                            <button onClick={() => { if (confirm(`Удалить swap ${sw.filename}?`)) removeSwap(sw.filename); }}
-                              className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 cursor-pointer"
-                              title="Удалить swap-файл">
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            {sw.type === 'file' && (
+                              <button onClick={() => { if (confirm(`Удалить swap ${sw.filename}?`)) removeSwap(sw.filename); }}
+                                className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 cursor-pointer"
+                                title="Удалить swap-файл">
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -656,6 +672,7 @@ export const HardwareView: React.FC<HardwareViewProps> = ({ authToken, showToast
                   <label className="text-slate-400 mb-1 block">Размер (МБ):</label>
                   <input type="number" value={swapCreateSize} onChange={(e) => setSwapCreateSize(e.target.value)}
                     min={1}
+                    max={262144}
                     className="w-28 px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-slate-200 focus:border-blue-500 focus:outline-none font-mono" />
                 </div>
                 <div>

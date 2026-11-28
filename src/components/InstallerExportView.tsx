@@ -28,6 +28,7 @@ import {
   Plus,
 } from 'lucide-react';
 import { copyText } from '../lib/clipboard';
+import { connectEventStream } from '../lib/eventStream';
 
 // ---------------------------------------------------------------------------
 // Types (mirror /api/installer/status)
@@ -174,14 +175,10 @@ export const InstallerExportView: React.FC<InstallerExportViewProps> = ({ authTo
   const oneLinerCommand = `curl -fsSL http://${hostIp}${window.location.port ? ':' + window.location.port : ''}/api/installer/script | sudo bash`;
 
   // -------------------------------------------------------------------------
-  // SSE live stream
+  // Authenticated live stream
   // -------------------------------------------------------------------------
   useEffect(() => {
-    const es = new EventSource('/api/installer/stream');
-    es.onopen = () => setConnected(true);
-    es.onerror = () => setConnected(false);
-
-    es.onmessage = (event) => {
+    return connectEventStream('/api/installer/stream', authToken, (event) => {
       try {
         const ev = JSON.parse(event.data);
         if (ev.type !== 'installer') return;
@@ -230,10 +227,8 @@ export const InstallerExportView: React.FC<InstallerExportViewProps> = ({ authTo
       } catch {
         // bad json, ignore
       }
-    };
-
-    return () => es.close();
-  }, []);
+    }, setConnected);
+  }, [authToken]);
 
   // Auto-scroll terminal
   useEffect(() => {
@@ -259,7 +254,9 @@ export const InstallerExportView: React.FC<InstallerExportViewProps> = ({ authTo
   const runDiagnostics = async () => {
     setLoadingDiagnostics(true);
     try {
-      const res = await fetch('/api/installer/check-requirements');
+      const res = await fetch('/api/installer/check-requirements', {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+      });
       if (res.ok) setDiagnostics(await res.json());
     } catch {
       // ignore
@@ -401,7 +398,6 @@ CMD ["node", "dist/server.js"]
 Description=Fixcat OS Manager Service
 Documentation=https://github.com/fixcat-offical/Fixcat-OS-Manager
 After=network.target docker.service
-Requires=docker.service
 
 [Service]
 Type=simple

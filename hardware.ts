@@ -2,10 +2,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { exec, execSync } from 'child_process';
-import { promisify } from 'util';
-
-const execAsync = promisify(exec);
+import { execFileSync } from 'child_process';
 
 interface HardwareDeps {
   requireAuth: (req: any, res: any, next: () => void) => void;
@@ -155,14 +152,27 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
 
   app.post('/api/hardware/cpu/frequency', requireAdmin, async (req, res) => {
     const mhz = Number(req.body?.mhz);
-    const cores: number[] = req.body?.cores || [];
+    const cores: unknown = req.body?.cores ?? [];
     if (!mhz || mhz <= 0) return res.status(400).json({ error: 'Укажите частоту в МГц больше 0' });
+    if (!Number.isFinite(mhz) || !Array.isArray(cores) || cores.some((core) => !Number.isInteger(core))) {
+      return res.status(400).json({ error: 'Некорректная частота или список ядер CPU.' });
+    }
+    const cpuIndices = new Set(listCpus().map((cpu) => cpu.index));
+    if (cores.some((core) => !cpuIndices.has(core as number))) {
+      return res.status(400).json({ error: 'Указано несуществующее ядро CPU.' });
+    }
+    const targetCores = cores as number[];
     const status = getCpuStatus();
-    const first = status.cpus[0];
-    const min = first?.minMhz || 0;
-    const max = first?.cpuMaxMhz || first?.maxMhz || Number.MAX_SAFE_INTEGER;
-    if (mhz < min || mhz > max) {
-      return res.status(400).json({ error: `Частота ${mhz} МГц вне диапазона [${min} .. ${max}] МГц` });
+    const targets = targetCores.length ? status.cpus.filter((cpu) => targetCores.includes(cpu.index)) : status.cpus;
+    const unsupported = targets.find((cpu) => {
+      const min = cpu.minMhz || 0;
+      const max = cpu.cpuMaxMhz || cpu.maxMhz || Number.MAX_SAFE_INTEGER;
+      return mhz < min || mhz > max;
+    });
+    if (unsupported) {
+      return res.status(400).json({
+        error: `Частота ${mhz} МГц вне допустимого диапазона для ядра ${unsupported.index} [${unsupported.minMhz || 0} .. ${unsupported.cpuMaxMhz || unsupported.maxMhz || '∞'}] МГц.`,
+      });
     }
     let canExact = false;
     try {
@@ -173,7 +183,7 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
       }
     } catch { canExact = false; }
 
-    const results = applyToCores(mhz !== undefined ? cores : [], (i, dir) => {
+    const results = applyToCores(targetCores, (i, dir) => {
       const gErr = writeFileSafe(path.join(dir, 'scaling_governor'), 'userspace');
       if (gErr) return `governor: ${gErr}`;
       if (canExact) {
@@ -187,22 +197,40 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
     if (failed.length === results.length) {
       return res.status(400).json({ error: `Не удалось задать частоту: ${failed[0].error}`, results });
     }
-    recordEvent('hardware', `Частота ядер ${cores.length ? `[${cores.join(',')}]` : '(всех)'} → ${mhz} МГц (${canExact ? 'userspace' : 'max-freq cap'})`);
+    recordEvent('hardware', `Частота ядер ${targetCores.length ? `[${targetCores.join(',')}]` : '(всех)'} → ${mhz} МГц (${canExact ? 'userspace' : 'max-freq cap'})`);
     res.json({
       success: true,
       mhz,
       mode: canExact ? 'exact' : 'cap',
       results,
       partialError: failed[0]?.error || null,
-      message: `Ядро${cores.length === 1 ? '' : 'а'} принудительно на ${mhz} МГц`,
+      message: `Ядро${targetCores.length === 1 ? '' : 'а'} принудительно на ${mhz} МГц`,
     });
   });
 
   app.post('/api/hardware/cpu/limits', requireAdmin, (req, res) => {
-    const minMhz = req.body?.minMhz !== undefined ? Number(req.body.minMhz) : null;
-    const maxMhz = req.body?.maxMhz !== undefined ? Number(req.body.maxMhz) : null;
+    const rawMin = req.body?.minMhz;
+    const rawMax = req.body?.maxMhz;
+    const minMhz = rawMin === undefined || rawMin === null || rawMin === '' ? null : Number(rawMin);
+    const maxMhz = rawMax === undefined || rawMax === null || rawMax === '' ? null : Number(rawMax);
     if (minMhz === null && maxMhz === null) {
       return res.status(400).json({ error: 'Укажите minMhz и/или maxMhz' });
+    }
+    if ((minMhz !== null && (!Number.isFinite(minMhz) || minMhz <= 0)) ||
+        (maxMhz !== null && (!Number.isFinite(maxMhz) || maxMhz <= 0)) ||
+        (minMhz !== null && maxMhz !== null && minMhz > maxMhz)) {
+      return res.status(400).json({ error: 'Укажите корректные положительные min/max частоты; min не может быть выше max.' });
+    }
+    const cpus = getCpuStatus().cpus;
+    const unsupported = cpus.find((cpu) => {
+      const supportedMin = cpu.minMhz || 0;
+      const supportedMax = cpu.cpuMaxMhz || cpu.maxMhz || Number.MAX_SAFE_INTEGER;
+      return (minMhz !== null && minMhz < supportedMin) || (maxMhz !== null && maxMhz > supportedMax);
+    });
+    if (unsupported) {
+      return res.status(400).json({
+        error: `Частоты выходят за поддерживаемый диапазон ядра ${unsupported.index} [${unsupported.minMhz || 0} .. ${unsupported.cpuMaxMhz || unsupported.maxMhz || '∞'}] МГц.`,
+      });
     }
     const results = applyToCores([], (i, dir) => {
       let err: string | null = null;
@@ -271,7 +299,8 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
     const hwmon = String(req.body?.hwmon || '');
     const channel = Number(req.body?.channel);
     const percent = Number(req.body?.percent);
-    if (!hwmon || !channel || isNaN(percent) || percent < 0 || percent > 100) {
+    if (!/^hwmon\d+$/.test(hwmon) || !Number.isInteger(channel) || channel < 1 ||
+        !Number.isFinite(percent) || percent < 0 || percent > 100) {
       return res.status(400).json({ error: 'hwmon/channel/percent (0-100) обязательны' });
     }
     const pwmPath = path.join(HWMON_BASE, hwmon, `pwm${channel}`);
@@ -292,6 +321,9 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
   app.post('/api/hardware/fans/pwm-auto', requireAdmin, (req, res) => {
     const hwmon = String(req.body?.hwmon || '');
     const channel = Number(req.body?.channel);
+    if (!/^hwmon\d+$/.test(hwmon) || !Number.isInteger(channel) || channel < 1) {
+      return res.status(400).json({ error: 'Некорректный hwmon или номер PWM-канала.' });
+    }
     const enablePath = path.join(HWMON_BASE, hwmon, `pwm${channel}_enable`);
     if (!fs.existsSync(enablePath)) {
       return res.status(400).json({ error: `PWM ${channel} не найден` });
@@ -310,8 +342,8 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
       return res.status(400).json({ error: 'Контроллер ноутбучного вентилятора thinkpad_acpi не найден' });
     }
     try {
-      execSyncSafe(`echo enable > ${THINKPAD_FAN}`);
-      execSyncSafe(`echo "level ${level}" > ${THINKPAD_FAN}`);
+      fs.writeFileSync(THINKPAD_FAN, 'enable\n', 'utf-8');
+      fs.writeFileSync(THINKPAD_FAN, `level ${level}\n`, 'utf-8');
       recordEvent('hardware', `Ноутбучный вентилятор ThinkPad → level ${level}`);
       res.json({ success: true, level, message: `Уровень вентилятора ThinkPad: ${level}` });
     } catch (e: any) {
@@ -346,15 +378,32 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
 
   function dfFreeMb(target: string): number | null {
     try {
-      const out = execSyncSafe(`df -k -P "${target}" | tail -1 | awk '{print $4}' `);
-      return Math.round((Number(out) || 0) / 1024);
+      const out = execFileSafe('df', ['-k', '-P', target]);
+      const availableKb = Number(out.trim().split('\n').at(-1)?.trim().split(/\s+/)[3]);
+      return Number.isFinite(availableKb) ? Math.round(availableKb / 1024) : null;
     } catch {
       return null;
     }
   }
 
-  function execSyncSafe(cmd: string): string {
-    return execSync(cmd, { timeout: 120000, encoding: 'utf-8' });
+  function execFileSafe(file: string, args: string[]): string {
+    return execFileSync(file, args, { timeout: 120000, encoding: 'utf-8' });
+  }
+
+  function normaliseSwapPath(raw: unknown): string | null {
+    const value = String(raw || '').trim();
+    if (!value.startsWith('/') || value.includes('\0') || /[\r\n]/.test(value)) return null;
+    const resolved = path.resolve(value);
+    if (resolved === '/' || resolved.split(path.sep).includes('..')) return null;
+    return resolved;
+  }
+
+  function isSwapDeclaredInFstab(swapPath: string): boolean {
+    const fstab = readFileSafe('/etc/fstab') || '';
+    return fstab.split('\n').some((line) => {
+      const trimmed = line.trim();
+      return trimmed && !trimmed.startsWith('#') && trimmed.split(/\s+/)[0] === swapPath;
+    });
   }
 
   app.get('/api/hardware/swap', requireAuth, (req, res) => {
@@ -379,34 +428,60 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
 
   app.post('/api/hardware/swap/create', requireAdmin, (req, res) => {
     const sizeMb = Number(req.body?.sizeMb);
-    const swapPath = String(req.body?.path || '/swapfile').trim();
-    const persist = Boolean(req.body?.persist);
-    if (!sizeMb || sizeMb <= 0) return res.status(400).json({ error: 'Укажите размер swap в МБ больше 0' });
+    const swapPath = normaliseSwapPath(req.body?.path || '/swapfile');
+    const persist = req.body?.persist === true;
+    if (req.body?.persist !== undefined && typeof req.body.persist !== 'boolean') {
+      return res.status(400).json({ error: 'Параметр persist должен быть логическим значением.' });
+    }
+    if (!Number.isSafeInteger(sizeMb) || sizeMb < 1 || sizeMb > 262144) {
+      return res.status(400).json({ error: 'Размер swap должен быть целым числом в диапазоне 1–262144 МБ.' });
+    }
+    if (!swapPath) return res.status(400).json({ error: 'Укажите абсолютный корректный путь к swap-файлу.' });
+    if (persist && /[\s\\]/.test(swapPath)) {
+      return res.status(400).json({ error: 'Для постоянного swap путь не должен содержать пробелы или обратные слеши.' });
+    }
+    let fileMayExist = false;
+    let swapActivated = false;
     try {
+      const freeMb = dfFreeMb(path.dirname(swapPath));
+      if (freeMb === null) {
+        return res.status(503).json({ error: 'Не удалось проверить свободное место на диске.' });
+      }
+      if (sizeMb > Math.max(0, freeMb - 256)) {
+        return res.status(400).json({ error: `Недостаточно места: свободно ${freeMb} МБ, оставьте не менее 256 МБ для системы.` });
+      }
       if (readSwaps().some((s) => s.filename === swapPath)) {
         return res.status(400).json({ error: `Swap "${swapPath}" уже активен` });
       }
-      if (fs.existsSync(swapPath)) {
+      try {
+        fs.lstatSync(swapPath);
         return res.status(400).json({ error: `Файл "${swapPath}" уже существует` });
+      } catch (err: any) {
+        if (err?.code !== 'ENOENT') return res.status(400).json({ error: 'Не удалось безопасно проверить путь swap-файла.' });
       }
       const dir = path.dirname(swapPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
       const out: string[] = [];
+      fileMayExist = true;
       try {
-        out.push(execSyncSafe(`fallocate -l ${sizeMb}M ${swapPath}`));
+        execFileSafe('fallocate', ['-l', `${sizeMb}M`, swapPath]);
       } catch {
-        execSyncSafe(`dd if=/dev/zero of=${swapPath} bs=1M count=${sizeMb} status=progress`);
+        execFileSync('dd', ['if=/dev/zero', `of=${swapPath}`, 'bs=1M', `count=${sizeMb}`], {
+          timeout: 120000,
+          stdio: 'ignore',
+        });
         out.push('(fallocate недоступен — использован dd)');
       }
-      execSyncSafe(`chmod 600 ${swapPath}`);
-      execSyncSafe(`mkswap ${swapPath}`);
-      execSyncSafe(`swapon ${swapPath}`);
+      execFileSafe('chmod', ['600', swapPath]);
+      execFileSafe('mkswap', [swapPath]);
+      execFileSafe('swapon', [swapPath]);
+      swapActivated = true;
       if (persist) {
         const line = `${swapPath} none swap sw 0 0`;
         const fstabPath = '/etc/fstab';
         const existing = readFileSafe(fstabPath) || '';
-        if (!existing.includes(swapPath)) {
+        if (!isSwapDeclaredInFstab(swapPath)) {
           fs.writeFileSync(fstabPath, existing.trimEnd() + '\n' + line + '\n', 'utf-8');
           out.push('Добавлено в /etc/fstab');
         }
@@ -414,15 +489,24 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
       recordEvent('hardware', `Swap создан: ${swapPath} (${sizeMb} МБ${persist ? ', постоянный' : ''})`);
       res.json({ success: true, swaps: readSwaps(), sizeMb, swapPath, persist, output: out.join('\n').trim(), message: `Swap ${sizeMb} МБ создан и активирован (${swapPath})` });
     } catch (e: any) {
+      if (swapActivated) {
+        try { execFileSafe('swapoff', [swapPath]); } catch { /* best effort rollback */ }
+      }
+      if (fileMayExist) {
+        try {
+          const stat = fs.lstatSync(swapPath);
+          if (stat.isFile() && !stat.isSymbolicLink()) fs.unlinkSync(swapPath);
+        } catch { /* no partial file remains */ }
+      }
       res.status(400).json({ error: e?.message || 'Не удалось создать swap' });
     }
   });
 
   app.post('/api/hardware/swap/activate', requireAdmin, (req, res) => {
-    const swapPath = String(req.body?.path || '');
-    if (!swapPath) return res.status(400).json({ error: 'Укажите путь к swap' });
+    const swapPath = normaliseSwapPath(req.body?.path);
+    if (!swapPath) return res.status(400).json({ error: 'Укажите абсолютный корректный путь к swap.' });
     try {
-      execSyncSafe(`swapon ${swapPath}`);
+      execFileSafe('swapon', [swapPath]);
       recordEvent('hardware', `Swap активирован: ${swapPath}`);
       res.json({ success: true, swaps: readSwaps(), message: `Swap активирован: ${swapPath}` });
     } catch (e: any) {
@@ -431,10 +515,10 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
   });
 
   app.post('/api/hardware/swap/deactivate', requireAdmin, (req, res) => {
-    const swapPath = String(req.body?.path || '');
-    if (!swapPath) return res.status(400).json({ error: 'Укажите путь к swap' });
+    const swapPath = normaliseSwapPath(req.body?.path);
+    if (!swapPath) return res.status(400).json({ error: 'Укажите абсолютный корректный путь к swap.' });
     try {
-      execSyncSafe(`swapoff ${swapPath}`);
+      execFileSafe('swapoff', [swapPath]);
       recordEvent('hardware', `Swap отключён: ${swapPath}`);
       res.json({ success: true, swaps: readSwaps(), message: `Swap отключён: ${swapPath}` });
     } catch (e: any) {
@@ -443,17 +527,30 @@ export function registerHardwareRoutes(app: express.Express, deps: HardwareDeps)
   });
 
   app.post('/api/hardware/swap/remove', requireAdmin, (req, res) => {
-    const swapPath = String(req.body?.path || '');
-    if (!swapPath.startsWith('/')) return res.status(400).json({ error: 'Некорректный путь' });
+    const swapPath = normaliseSwapPath(req.body?.path);
+    if (!swapPath) return res.status(400).json({ error: 'Некорректный путь' });
     if (!fs.existsSync(swapPath)) return res.status(400).json({ error: `Файл ${swapPath} не найден` });
+    let stat: fs.Stats;
     try {
-      execSyncSafe(`swapoff ${swapPath} 2>/dev/null || true`);
-      execSyncSafe(`rm -f ${swapPath}`);
+      stat = fs.lstatSync(swapPath);
+    } catch {
+      return res.status(400).json({ error: `Не удалось проверить файл ${swapPath}` });
+    }
+    const isActiveFileSwap = readSwaps().some((swap) => swap.filename === swapPath && swap.type === 'file');
+    if (!stat.isFile() || stat.isSymbolicLink() || (!isActiveFileSwap && !isSwapDeclaredInFstab(swapPath))) {
+      return res.status(403).json({ error: 'Удалять можно только обычные файлы, подключённые как swap или объявленные в /etc/fstab.' });
+    }
+    try {
+      try { execFileSafe('swapoff', [swapPath]); } catch { /* already inactive */ }
+      fs.unlinkSync(swapPath);
       // remove fstab line
       const fstabPath = '/etc/fstab';
       if (fs.existsSync(fstabPath)) {
         const content = readFileSafe(fstabPath) || '';
-        const filtered = content.split('\n').filter((l) => !l.includes(swapPath)).join('\n');
+        const filtered = content.split('\n').filter((line) => {
+          const trimmed = line.trim();
+          return trimmed.startsWith('#') || trimmed.split(/\s+/)[0] !== swapPath;
+        }).join('\n');
         fs.writeFileSync(fstabPath, filtered, 'utf-8');
       }
       recordEvent('hardware', `Swap удалён: ${swapPath}`);

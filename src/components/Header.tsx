@@ -10,6 +10,7 @@ import {
   LogOut,
   Clock,
   Monitor,
+  KeyRound,
 } from 'lucide-react';
 import { SystemInfo, NodeItem } from '../types';
 import { PanelTheme } from '../lib/useTheme';
@@ -31,6 +32,8 @@ interface HeaderProps {
   onChangeNode?: (id: string) => void;
   theme?: PanelTheme;
   onThemeChange?: (t: PanelTheme) => void;
+  isAdmin?: boolean;
+  onChangePassword?: () => void;
 }
 
 const THEMES: { id: PanelTheme; label: string }[] = [
@@ -69,6 +72,8 @@ export const Header: React.FC<HeaderProps> = ({
   onChangeNode,
   theme = 'panel',
   onThemeChange,
+  isAdmin = false,
+  onChangePassword,
 }) => {
   const { title, subtitle } = TAB_DEF[currentTab] ?? { title: 'Fixcat OS Manager', subtitle: 'Docker & Контейнеры' };
 
@@ -108,7 +113,7 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       <div className="flex items-center gap-2 flex-wrap justify-end">
-        {onChangeNode && nodes.length > 0 && (
+        {isAdmin && onChangeNode && nodes.length > 0 && (
           <div
             className="relative flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg border border-rule"
             style={{ background: 'var(--color-band-bg)' }}
@@ -216,14 +221,27 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         )}
 
-        <button
-          id="btn-header-deploy"
-          onClick={onOpenDeploy}
-          className="btn-primary"
-        >
-          <Plus className="w-4 h-4" />
-          <span className="hidden sm:inline">Запустить ОС</span>
-        </button>
+        {isAdmin && (
+          <button
+            id="btn-header-deploy"
+            onClick={onOpenDeploy}
+            className="btn-primary"
+          >
+            <Plus className="w-4 h-4" />
+            <span className="hidden sm:inline">Запустить ОС</span>
+          </button>
+        )}
+
+        {onChangePassword && (
+          <button
+            onClick={onChangePassword}
+            className="p-2 rounded-lg border border-rule bg-paper text-muted hover:text-accent transition-colors cursor-pointer"
+            title="Изменить свой пароль"
+            aria-label="Изменить пароль"
+          >
+            <KeyRound className="w-4 h-4" />
+          </button>
+        )}
 
         {onLogout && (
           <button

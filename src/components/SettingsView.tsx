@@ -19,7 +19,6 @@ import {
   AlertCircle,
   Sliders,
   Globe2,
-  Tv,
   Image,
   Gauge,
   MemoryStick,
@@ -59,18 +58,19 @@ interface SettingsViewProps {
   systemInfo: SystemInfo | null;
   authToken?: string | null;
   api?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  onConfigChanged?: () => void;
 }
 
 const SETTING_GROUPS: { label: string; icon: any; keys: string[] }[] = [
   {
     label: 'Основные параметры',
     icon: Sliders,
-    keys: ['panelTitle', 'language', 'theme', 'compactMode', 'animationsEnabled', 'logLevel'],
+    keys: ['panelTitle'],
   },
   {
     label: 'Docker и контейнеры',
     icon: Server,
-    keys: ['autoDetectNoVnc', 'defaultRestartPolicy', 'defaultResolution', 'defaultRamMb', 'defaultCpuCores', 'defaultOsTemplate'],
+    keys: ['defaultRestartPolicy', 'defaultResolution', 'defaultRamMb', 'defaultCpuCores', 'defaultOsTemplate'],
   },
   {
     label: 'Мониторинг и ресурсы',
@@ -78,25 +78,14 @@ const SETTING_GROUPS: { label: string; icon: any; keys: string[] }[] = [
     keys: ['statsEnabled', 'enableGpuTelemetry', 'enableEventJournal', 'maxHistoryPoints', 'networkPollingEnabled'],
   },
   {
-    label: 'noVNC и доступ',
-    icon: Tv,
-    keys: ['novncScaleMode', 'autoOpenNovnc'],
-  },
-  {
     label: 'Обновления и бэкапы',
     icon: RefreshCw,
-    keys: ['updateChannel', 'enableAutoUpdateCheck', 'backupRetentionDays', 'swapAutoCleanup'],
+    keys: ['updateChannel', 'enableAutoUpdateCheck'],
   },
 ];
 
 const SETTING_LABELS: Record<string, { name: string; desc: string; type: string; options?: string[] }> = {
   panelTitle: { name: 'Название панели', desc: 'Отображается в заголовке вкладки', type: 'text' },
-  language: { name: 'Язык интерфейса', desc: 'Текущий: русский', type: 'select', options: ['ru', 'en', 'uk'] },
-  theme: { name: 'Тема оформления', desc: 'Тёмная тема по умолчанию', type: 'select', options: ['dark', 'light', 'auto'] },
-  compactMode: { name: 'Компактный режим', desc: 'Уменьшенные отступы', type: 'bool' },
-  animationsEnabled: { name: 'Анимации', desc: 'Плавные переходы и анимации', type: 'bool' },
-  logLevel: { name: 'Уровень логирования', desc: 'Влияет на серверные логи', type: 'select', options: ['debug', 'info', 'warn', 'error'] },
-  autoDetectNoVnc: { name: 'Авто-обнаружение noVNC', desc: 'Сканировать порты noVNC автоматически', type: 'bool' },
   defaultRestartPolicy: { name: 'Политика автозапуска', desc: 'По умолчанию при создании контейнера', type: 'select', options: ['no', 'always', 'unless-stopped', 'on-failure'] },
   defaultResolution: { name: 'Разрешение по умолчанию', desc: 'Используется при развёртывании ОС', type: 'select', options: ['1920x1080', '1600x900', '1280x720', '1024x768'] },
   defaultRamMb: { name: 'RAM по умолчанию (MB)', desc: 'Оперативная память для нового контейнера', type: 'number' },
@@ -107,26 +96,25 @@ const SETTING_LABELS: Record<string, { name: string; desc: string; type: string;
   enableEventJournal: { name: 'Журнал событий', desc: 'Запись действий в панели', type: 'bool' },
   maxHistoryPoints: { name: 'Точек истории', desc: 'Макс. точек на графике (5-200)', type: 'number' },
   networkPollingEnabled: { name: 'Мониторинг сети', desc: 'Отслеживать RX/TX', type: 'bool' },
-  novncScaleMode: { name: 'Масштабирование noVNC', desc: 'Как вписывать VNC в окно браузера', type: 'select', options: ['fit', 'scale', 'remote'] },
-  autoOpenNovnc: { name: 'Авто-открытие noVNC', desc: 'При клике на контейнер', type: 'bool' },
   updateChannel: { name: 'Канал обновлений', desc: 'Git-ветка для обновления панели', type: 'select', options: ['main', 'dev', 'nightly'] },
   enableAutoUpdateCheck: { name: 'Авто-проверка обновлений', desc: 'Проверять наличие обновлений', type: 'bool' },
-  backupRetentionDays: { name: 'Хранение бэкапов (дней)', desc: 'Срок жизни резервных копий', type: 'number' },
-  swapAutoCleanup: { name: 'Автоочистка swap', desc: 'Отключать при нехватке диска', type: 'bool' },
 };
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   systemInfo,
   authToken,
   api,
+  onConfigChanged,
 }) => {
   const run = api || fetch;
   const [hostIp, setHostIp] = useState(systemInfo?.config?.hostIp || 'localhost');
   const [dockerSocket, setDockerSocket] = useState(systemInfo?.config?.dockerSocketPath || '/var/run/docker.sock');
   const [dockerTcp, setDockerTcp] = useState(systemInfo?.config?.dockerTcpHost || '');
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [copiedScript, setCopiedScript] = useState(false);
   const [dockerInfo, setDockerInfo] = useState<DockerInfo | null>(null);
+  const [apiKeyValue, setApiKeyValue] = useState<string | null>(null);
   const [images, setImages] = useState<DockerImage[] | null>(null);
   const [configBackupStatus, setConfigBackupStatus] = useState<'idle' | 'ok' | 'err'>('idle');
   const [configRestoreStatus, setConfigRestoreStatus] = useState<'idle' | 'ok' | 'err'>('idle');
@@ -152,35 +140,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       .catch(() => {});
   };
 
+  const fetchApiKey = () => {
+    run('/api/config/api-key', { headers: authHeader })
+      .then((res) => res.ok ? res.json() : null)
+      .then((data) => setApiKeyValue(data?.apiKey || null))
+      .catch(() => setApiKeyValue(null));
+  };
+
   useEffect(() => {
     fetchDockerInfo();
     run('/api/images').then((r) => r.json()).then((d) => setImages(d.images || [])).catch(() => setImages(null));
     fetchUpdateStatus();
-  }, [api]);
+    fetchApiKey();
+  }, [api, authToken]);
 
   const isDockerActive = systemInfo?.docker?.socketAvailable || systemInfo?.docker?.mode === 'connected';
 
   const handleSaveConnection = async (e: React.FormEvent) => {
     e.preventDefault();
-    await run('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeader },
-      body: JSON.stringify({ hostIp, dockerSocketPath: dockerSocket, dockerTcpHost: dockerTcp }),
-    });
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2500);
+    setSaveError(null);
+    setSaved(false);
+    try {
+      const res = await run('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeader },
+        body: JSON.stringify({ hostIp, dockerSocketPath: dockerSocket, dockerTcpHost: dockerTcp }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Не удалось сохранить подключение.');
+      setSaved(true);
+      onConfigChanged?.();
+      setTimeout(() => setSaved(false), 2500);
+    } catch (error: any) {
+      setSaveError(error?.message || 'Не удалось сохранить подключение.');
+    }
   };
 
   const saveSetting = async (key: string, value: any) => {
+    const previous = config[key];
     setConfig((prev) => ({ ...prev, [key]: value }));
+    setSaveError(null);
     try {
-      await run('/api/config', {
+      const res = await run('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeader },
         body: JSON.stringify({ [key]: value }),
       });
-    } catch {
-      // ignore
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Не удалось сохранить «${key}».`);
+      if (key === 'panelTitle') document.title = value || 'Fixcat OS Manager';
+      onConfigChanged?.();
+    } catch (error: any) {
+      setConfig((prev) => ({ ...prev, [key]: previous }));
+      if (key === 'panelTitle') document.title = previous || 'Fixcat OS Manager';
+      setSaveError(error?.message || `Не удалось сохранить «${key}».`);
     }
   };
 
@@ -323,6 +336,7 @@ docker run -d \\
           </button>
         </div>
       </form>
+      {saveError && <p role="alert" className="p-3 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-300 text-xs">{saveError}</p>}
 
       {/* API Key for Node Integration */}
       {authToken && (
@@ -337,10 +351,10 @@ docker run -d \\
             Этот API ключ используется для подключения других панелей Fixcat OS Manager в качестве <b className="text-slate-200">узлов</b>. Скопируйте его на вкладке <b className="text-slate-200">Связанные ПК</b> на втором устройстве.
           </p>
           <div className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5">
-            <code className="flex-1 text-[11px] text-slate-300 font-mono break-all select-all">{systemInfo?.apiKey || '••••••••'}</code>
+            <code className="flex-1 text-[11px] text-slate-300 font-mono break-all select-all">{apiKeyValue || '••••••••'}</code>
             <button
               onClick={() => {
-                copyText(systemInfo?.apiKey || '');
+                if (apiKeyValue) copyText(apiKeyValue);
               }}
               className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 shrink-0 cursor-pointer"
               title="Скопировать ключ"
@@ -357,10 +371,14 @@ docker run -d \\
                   });
                   const data = await res.json();
                   if (res.ok) {
+                    setApiKeyValue(data.apiKey || null);
                     showToast('API ключ обновлён! Обновите ключ на подключённых узлах.', 'info');
-                    window.location.reload();
+                  } else {
+                    showToast(data.error || 'Не удалось обновить API-ключ.', 'error');
                   }
-                } catch {}
+                } catch {
+                  showToast('Ошибка сети при обновлении API-ключа.', 'error');
+                }
               }}
               className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/25 text-[11px] font-semibold shrink-0 cursor-pointer"
             >
@@ -373,7 +391,7 @@ docker run -d \\
         </div>
       )}
 
-      {/* Panel Settings (25 settings in groups) */}
+      {/* Supported panel settings */}
       <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
         <h3 className="font-bold text-white text-sm uppercase tracking-wider flex items-center gap-2 mb-3">
           <Settings className="w-4 h-4 text-amber-400" />

@@ -5,12 +5,13 @@ import { FixcatLogo } from './icons/OSIcons';
 interface AuthViewProps {
   isRegistered: boolean;
   onLogin: (username: string, password: string) => Promise<boolean>;
-  onRegister: (username: string, password: string) => Promise<boolean>;
+  onRegister: (username: string, password: string, setupToken: string) => Promise<boolean>;
 }
 
 export const AuthView: React.FC<AuthViewProps> = ({ isRegistered, onLogin, onRegister }) => {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  const [setupToken, setSetupToken] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -29,8 +30,12 @@ export const AuthView: React.FC<AuthViewProps> = ({ isRegistered, onLogin, onReg
       return;
     }
 
-    if (!isRegistered && password.length < 4) {
-      setError('Пароль должен содержать минимум 4 символа');
+    if (!isRegistered && password.length < 8) {
+      setError('Пароль должен содержать минимум 8 символов');
+      return;
+    }
+    if (!isRegistered && !setupToken.trim()) {
+      setError('Введите одноразовый код первичной настройки с сервера');
       return;
     }
 
@@ -40,7 +45,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ isRegistered, onLogin, onReg
         const success = await onLogin(username.trim(), password);
         if (!success) setError('Неверное имя пользователя или пароль');
       } else {
-        const success = await onRegister(username.trim(), password);
+        const success = await onRegister(username.trim(), password, setupToken.trim());
         if (!success) setError('Ошибка при создании администратора');
       }
     } catch (err: any) {
@@ -86,7 +91,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ isRegistered, onLogin, onReg
           <span className="opacity-90">
             {isRegistered
               ? 'Авторизация с сохранением сессии в локальной БД'
-              : 'Введите логин и пароль для создания аккаунта суперадмина'}
+                : 'Введите логин и пароль для создания аккаунта администратора'}
           </span>
         </div>
 
@@ -132,6 +137,26 @@ export const AuthView: React.FC<AuthViewProps> = ({ isRegistered, onLogin, onReg
 
           {!isRegistered && (
             <div>
+              <label className="mono-label block mb-1.5">Код первичной настройки</label>
+              <div className="relative">
+                <ShieldCheck className="w-4 h-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="password"
+                  value={setupToken}
+                  onChange={(e) => setSetupToken(e.target.value)}
+                  placeholder="Получите на сервере: data/setup-token"
+                  className="w-full pl-10 pr-4 py-3 bg-paper-2 border border-rule rounded-md text-ink-2 text-xs focus:border-accent focus:outline-none transition-colors placeholder:text-muted"
+                  required
+                />
+              </div>
+              <p className="mono-label mt-1.5 text-[10px]">
+                Код выведен в журнал сервиса; также доступен в файле data/setup-token.
+              </p>
+            </div>
+          )}
+
+          {!isRegistered && (
+            <div>
               <label className="mono-label block mb-1.5">Подтверждение пароля</label>
               <div className="relative">
                 <Lock className="w-4 h-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -167,7 +192,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ isRegistered, onLogin, onReg
         </form>
 
         <div className="mt-8 pt-4 border-t border-rule-2/60 text-center mono-label text-muted">
-          Fixcat OS Manager v2.7 &bull; Локальная авторизация
+          Fixcat OS Manager v2.8 &bull; Локальная авторизация
         </div>
       </div>
     </div>

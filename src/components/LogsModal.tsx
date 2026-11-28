@@ -28,7 +28,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ container, onClose, api })
     try {
       const res = await (api || fetch)(`/api/containers/${container.Id}/logs`);
       const data = await res.json();
-      setLogs(data.logs || 'Логи отсутствуют.');
+      setLogs(res.ok ? data.logs || 'Логи отсутствуют.' : data.error || data.logs || 'Не удалось получить логи контейнера.');
     } catch {
       setLogs('Ошибка получения логов контейнера.');
     } finally {

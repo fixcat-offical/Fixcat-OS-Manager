@@ -29,6 +29,7 @@ export const ContainerInspectModal: React.FC<ContainerInspectModalProps> = ({
 
   const [inspectData, setInspectData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<'overview' | 'json' | 'env' | 'mounts'>('overview');
 
@@ -37,9 +38,16 @@ export const ContainerInspectModal: React.FC<ContainerInspectModalProps> = ({
     try {
       const res = await (api || fetch)(`/api/containers/${container.Id}/inspect`);
       const data = await res.json();
-      setInspectData(data.inspect || data);
+      if (!res.ok) {
+        setInspectData(null);
+        setError(data.error || 'Не удалось получить подробную информацию контейнера.');
+      } else {
+        setError(null);
+        setInspectData(data.inspect || data);
+      }
     } catch {
       setInspectData(null);
+      setError('Ошибка запроса информации контейнера.');
     } finally {
       setLoading(false);
     }
@@ -130,6 +138,10 @@ export const ContainerInspectModal: React.FC<ContainerInspectModalProps> = ({
           {loading ? (
             <div className="h-full flex items-center justify-center text-slate-400">
               <RotateCw className="w-5 h-5 animate-spin text-blue-400 mr-2" /> Загрузка данных инспекции...
+            </div>
+          ) : error ? (
+            <div role="alert" className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300">
+              {error}
             </div>
           ) : activeTab === 'json' ? (
             <pre className="p-4 bg-slate-950 rounded-xl text-slate-300 text-[11px] overflow-x-auto whitespace-pre-wrap">

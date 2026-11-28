@@ -29,6 +29,7 @@ interface SidebarProps {
   setMobileOpen?: (open: boolean) => void;
   isOpenMobile?: boolean;
   onCloseMobile?: () => void;
+  isAdmin?: boolean;
 }
 
 interface MenuItem {
@@ -52,6 +53,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   setMobileOpen,
   isOpenMobile,
   onCloseMobile,
+  isAdmin = false,
 }) => {
   const isMobileDrawerOpen = Boolean(mobileOpen || isOpenMobile);
   const handleClose = () => {
@@ -89,6 +91,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       tone: isConnected ? 'ok' : 'warn',
     },
   ];
+  const visibleMenuItems = isAdmin
+    ? menuItems
+    : menuItems.filter((item) => ['dashboard', 'containers', 'resources', 'novnc'].includes(item.id));
 
   const toneClass = (tone?: MenuItem['tone']) => {
     switch (tone) {
@@ -133,7 +138,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         <nav className="p-3 space-y-1">
-          {menuItems.map((item) => {
+          {visibleMenuItems.map((item) => {
             const Icon = item.icon;
             const isActive = currentTab === item.id;
             return (
