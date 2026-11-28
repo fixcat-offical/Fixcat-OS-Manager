@@ -315,17 +315,33 @@ else
 fi
 
 step "6/9 — Модули панели (образы ОС)"
+if [[ "$PRELOAD_OS" == "1" && "$ASSUME_YES" != "1" ]]; then
+  PRELOAD_ANSWER="$(read_input "Предзагрузить образы ОС (может занять десятки минут и гигабайты)? [y/N]: ")"
+  [[ "${PRELOAD_ANSWER,,}" == "y" || "${PRELOAD_ANSWER,,}" == "yes" ]] || PRELOAD_OS=0
+fi
 if [[ "$PRELOAD_OS" == "1" ]] && command -v docker >/dev/null 2>&1; then
   IMAGES=( "accetto/ubuntu-vnc-xfce-g3:latest" "ghcr.io/linuxserver/webtop:debian-xfce" "kasmweb/kali-rolling-desktop:1.16.0" "ghcr.io/linuxserver/webtop:alpine-kde" "dockurr/windows:6.04" )
+  FAILED_IMAGES=0
   for img in "${IMAGES[@]}"; do
     if docker image inspect "$img" >/dev/null 2>&1; then
       ok "Образ уже загружен: $img"
     else
       info "Docker pull: $img (может занять время)..."
-      exec_cmd docker pull "$img" || warn "Не удалось загрузить $img (можно докачать позже из панели «Модули»)."
+      if exec_cmd docker pull "$img"; then
+        ok "Образ загружен: $img"
+      else
+        FAILED_IMAGES=$((FAILED_IMAGES + 1))
+        warn "Не удалось загрузить $img (можно докачать позже из панели «Модули»)."
+      fi
     fi
   done
-  ok "Модули ОС загружены."
+  if [[ "$DRY_RUN" == "1" ]]; then
+    info "[DRY-RUN] Образы не загружались."
+  elif [[ "$FAILED_IMAGES" -eq 0 ]]; then
+    ok "Все выбранные образы ОС загружены."
+  else
+    warn "Загружено не всё: $FAILED_IMAGES из ${#IMAGES[@]} образов не скачаны. Панель установится; остальные образы доступны во вкладке «Модули»."
+  fi
 else
   warn "Загрузка образов пропущена или Docker недоступен."
 fi

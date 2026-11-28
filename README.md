@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/fixcat-offical/Fixcat-OS-Manager/ma
 ### Способ 1 — Одна команда (рекомендуется)
 
 Скрипт сам: определит ОС, поставит `Docker`, `Node.js`, `NVIDIA Toolkit`,
-предзагрузит ОС-образы из каталога модулей, соберёт панель и создаст системную службу `systemd`.
+соберёт панель и создаст системную службу `systemd`. В интерактивной установке можно отдельно выбрать предзагрузку ОС-образов — она может занять десятки минут и гигабайты диска.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/fixcat-offical/Fixcat-OS-Manager/main/install.sh | sudo bash
@@ -70,7 +70,7 @@ curl -fsSL https://raw.githubusercontent.com/fixcat-offical/Fixcat-OS-Manager/ma
 Развёрнутые примеры:
 
 ```bash
-# Полностью автоматически, свой порт:
+# Полностью автоматически, свой порт (образа ОС загружаются):
 curl -fsSL https://raw.githubusercontent.com/fixcat-offical/Fixcat-OS-Manager/main/install.sh -o install.sh \
   && sudo bash install.sh --port 8080 --yes
 
